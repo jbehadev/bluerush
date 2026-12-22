@@ -10,9 +10,11 @@
 //!     buildings / ruin pieces / trees out. Same terrain → same layout every run
 //!     (randomness comes from `hash01` of grid positions, not an RNG). It's where
 //!     all the placement rules live, and what the unit tests check.
-//!   * `rebuild_scenery` uses Bevy change detection: whenever the `Terrain` (a
+//!   * `rebuild_scenery` uses Bevy change detection: whenever `Source` (a
 //!     level switch) or `ActiveScenery` (a button) changes, it despawns every
 //!     `Scenery` entity and spawns the new plan.
+//!   * `settle_scenery` lowers standing pieces when the ground under them (their
+//!     `Footing`) drops.
 //!   * Sets are placed in a fixed order — city, ruins, trees — and share an
 //!     `Occupancy` grid, so later sets never grow through earlier ones.
 //!   * Nothing goes where the water reaches in its first `DRY_SECS` — found by
@@ -36,9 +38,10 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2, TAU};
 
 use crate::flood::{
-    cell_of, cell_to_world, ground_at, height_fraction, idx, predict_wet, smoothstep, terrain_normal, Blocker,
-    Paused, Source, Terrain, Water, BTN_OFF, CELL, D, DT, GROUND_SAND_LINE, POUR_ON, W, WET,
+    cell_of, cell_to_world, idx, predict_wet, smoothstep, Blocker, Paused, Source, Water, BTN_OFF, CELL, D, DT,
+    POUR_ON, W, WET,
 };
+use crate::terrain::{ground_at, height_fraction, terrain_normal, Terrain, GROUND_SAND_LINE};
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -680,7 +683,7 @@ impl Plugin for SceneryPlugin {
                     update_scenery_highlight,
                     // `Terrain` + `Source` are inserted by flood's setup; wait for them.
                     rebuild_scenery.run_if(resource_exists::<Terrain>).run_if(resource_exists::<Source>),
-                    (wear_scenery, collapse_scenery, drift_debris)
+                    (settle_scenery, wear_scenery, collapse_scenery, drift_debris)
                         .chain()
                         .run_if(resource_exists::<Water>)
                         .run_if(|paused: Res<Paused>| !paused.0),
@@ -708,6 +711,26 @@ impl Breakable {
         // front edge, where the water drains).
         Breakable { strength, health: 1.0, cells, rest, pivot, push: Vec2::Y, fate }
     }
+}
+
+/// The ground a piece stands on: `ground` is the lowest height under it that it
+/// has settled to so far. When the ground drops, `settle_scenery` lowers the piece.
+#[derive(Component)]
+struct Footing {
+    cells: Vec<usize>,
+    ground: f32,
+}
+
+impl Footing {
+    fn new(cells: Vec<usize>, terrain: &[f32]) -> Self {
+        let ground = lowest(&cells, terrain);
+        Footing { cells, ground }
+    }
+}
+
+/// The lowest ground among `cells`.
+fn lowest(cells: &[usize], terrain: &[f32]) -> f32 {
+    cells.iter().map(|&c| terrain[c]).fold(f32::INFINITY, f32::min)
 }
 
 /// What happens to a piece once it gives way.
@@ -807,7 +830,7 @@ fn setup_scenery_assets(
     commands.insert_resource(assets);
 }
 
-/// Respawn all scenery whenever the terrain (level switch) or the active sets
+/// Respawn all scenery whenever the level or the active sets
 /// (panel buttons) change. Change detection makes this free on other frames.
 fn rebuild_scenery(
     mut commands: Commands,
@@ -822,35 +845,40 @@ fn rebuild_scenery(
     // reuses it instead of re-running the sim.
     mut wet: Local<Vec<bool>>,
 ) {
-    let level_changed = terrain.is_changed() || source.is_changed();
+    // `Source` is only written when a level loads (`Terrain` can change any time).
+    let level_changed = source.is_changed();
     // R drains the water (flood.rs); here it also rebuilds whatever was wrecked.
     let reset = keys.just_pressed(KeyCode::KeyR);
     if !level_changed && !active.is_changed() && !reset {
         return;
     }
     if level_changed || wet.is_empty() {
-        *wet = predict_wet(&terrain.0, &source, DRY_SECS);
+        *wet = predict_wet(&terrain.height, &source, DRY_SECS);
     }
     // Despawning a root takes its children (trunk, roof, …) with it. `try_`:
     // debris that drifted off the map this frame may already be on its way out.
     for entity in &existing {
         commands.entity(entity).try_despawn();
     }
-    let plan = plan_scenery(&terrain.0, &wet, &active);
+    // A new level or R starts from the land as loaded; a button toggle dresses
+    // the land as it is now. (Using `original` on R means it doesn't matter
+    // whether the land itself has been put back yet this frame.)
+    let ground = if level_changed || reset { &terrain.original } else { &terrain.height };
+    let plan = plan_scenery(ground, &wet, &active);
     for b in &plan.buildings {
-        spawn_building(&mut commands, &assets, b);
+        spawn_building(&mut commands, &assets, ground, b);
     }
     if !plan.ruins.is_empty() {
-        spawn_ruins(&mut commands, &assets, &plan.ruins);
+        spawn_ruins(&mut commands, &assets, ground, &plan.ruins);
     }
     for tree in &plan.trees {
-        spawn_tree(&mut commands, &assets, tree);
+        spawn_tree(&mut commands, &assets, ground, tree);
     }
 }
 
 /// A tree is a root entity (position, size, turn) with trunk and canopy as
 /// children placed relative to it, so the parts move and scale together.
-fn spawn_tree(commands: &mut Commands, assets: &SceneryAssets, spot: &TreeSpot) {
+fn spawn_tree(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f32], spot: &TreeSpot) {
     // Sink the base a little so the trunk never hovers on a slope.
     let root = Transform::from_xyz(spot.pos.x, spot.ground - 0.5, spot.pos.y)
         .with_rotation(Quat::from_rotation_y(spot.yaw))
@@ -864,10 +892,11 @@ fn spawn_tree(commands: &mut Commands, assets: &SceneryAssets, spot: &TreeSpot) 
         root.translation,
         Fate::Topple { floats: true },
     );
+    let footing = Footing::new(cells_near(spot.pos, CELL), terrain);
     match spot.kind {
         TreeKind::Broadleaf => {
             let green = assets.leaves[spot.shade].clone();
-            commands.spawn((Scenery, breakable, root, Visibility::default(), children![
+            commands.spawn((Scenery, breakable, footing, root, Visibility::default(), children![
                 trunk,
                 (Mesh3d(assets.crown.clone()), MeshMaterial3d(green),
                     Transform::from_xyz(0.0, 10.5, 0.0).with_scale(Vec3::new(1.0, 0.85, 1.0))),
@@ -875,7 +904,7 @@ fn spawn_tree(commands: &mut Commands, assets: &SceneryAssets, spot: &TreeSpot) 
         }
         TreeKind::Conifer => {
             let green = assets.needles[spot.shade].clone();
-            commands.spawn((Scenery, breakable, root, Visibility::default(), children![
+            commands.spawn((Scenery, breakable, footing, root, Visibility::default(), children![
                 trunk,
                 (Mesh3d(assets.cone_low.clone()), MeshMaterial3d(green.clone()), Transform::from_xyz(0.0, 9.0, 0.0)),
                 (Mesh3d(assets.cone_high.clone()), MeshMaterial3d(green), Transform::from_xyz(0.0, 14.0, 0.0)),
@@ -886,7 +915,7 @@ fn spawn_tree(commands: &mut Commands, assets: &SceneryAssets, spot: &TreeSpot) 
 
 /// A building: walls (a scaled cube) under a pyramid roof with a little overhang.
 /// It dams the water up to its eaves until it falls in.
-fn spawn_building(commands: &mut Commands, assets: &SceneryAssets, b: &Building) {
+fn spawn_building(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f32], b: &Building) {
     let s = b.size;
     let root = Transform::from_xyz(b.pos.x, b.base, b.pos.y);
     let half = Vec2::new(s.x, s.z) / 2.0;
@@ -899,6 +928,7 @@ fn spawn_building(commands: &mut Commands, assets: &SceneryAssets, b: &Building)
             root.translation,
             Fate::Crumble { size: s, wall: b.wall, roof: b.roof_tint },
         ),
+        Footing::new(cells_under(root.translation, half, Quat::IDENTITY), terrain),
         Blocker { cells: cells_under(root.translation, half, Quat::IDENTITY), top: b.base + s.y },
         root,
         Visibility::default(),
@@ -914,7 +944,7 @@ fn spawn_building(commands: &mut Commands, assets: &SceneryAssets, b: &Building)
 
 /// Each ruin piece is its own entity (so each can fall on its own), already
 /// in world space. Standing walls and columns can break; walls also dam.
-fn spawn_ruins(commands: &mut Commands, assets: &SceneryAssets, pieces: &[RuinPiece]) {
+fn spawn_ruins(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f32], pieces: &[RuinPiece]) {
     for p in pieces {
         let (mesh, strength) = match p.shape {
             PieceShape::Block => (assets.cube.clone(), RUIN_WALL_STRENGTH),
@@ -922,12 +952,13 @@ fn spawn_ruins(commands: &mut Commands, assets: &SceneryAssets, pieces: &[RuinPi
         };
         let material = if p.mossy { assets.moss.clone() } else { assets.stone.clone() };
         let rest = Transform { translation: p.center, rotation: p.rotation, scale: p.size };
-        let mut piece = commands.spawn((Scenery, Mesh3d(mesh), MeshMaterial3d(material), rest));
+        let half = Vec2::new(p.size.x, p.size.z) / 2.0;
+        let footing = Footing::new(cells_under(p.center, half, p.rotation), terrain);
+        let mut piece = commands.spawn((Scenery, footing, Mesh3d(mesh), MeshMaterial3d(material), rest));
         if !p.breakable {
             continue;
         }
         let at = Vec2::new(p.center.x, p.center.z);
-        let half = Vec2::new(p.size.x, p.size.z) / 2.0;
         let pivot = p.center - Vec3::Y * p.size.y / 2.0; // middle of its base
         piece.insert(Breakable::new(
             strength,
@@ -944,6 +975,37 @@ fn spawn_ruins(commands: &mut Commands, assets: &SceneryAssets, pieces: &[RuinPi
 
 // --- Destruction ------------------------------------------------------------
 
+/// Lower every piece whose ground has dropped, together with everything that
+/// remembers its height: the pose it leans or falls from, and how high it dams.
+/// (Ground that rises just buries the foot of the piece.)
+fn settle_scenery(
+    terrain: Res<Terrain>,
+    mut q: Query<(&mut Footing, &mut Transform, Option<&mut Breakable>, Option<&mut Collapsing>, Option<&mut Blocker>)>,
+) {
+    if !terrain.is_changed() {
+        return;
+    }
+    for (mut footing, mut tf, breakable, collapsing, blocker) in &mut q {
+        let drop = footing.ground - lowest(&footing.cells, &terrain.height);
+        if drop <= 0.0 || !drop.is_finite() {
+            continue;
+        }
+        footing.ground -= drop;
+        tf.translation.y -= drop;
+        if let Some(mut b) = breakable {
+            b.rest.translation.y -= drop;
+            b.pivot.y -= drop;
+        }
+        if let Some(mut c) = collapsing {
+            c.rest.translation.y -= drop;
+            c.pivot.y -= drop;
+        }
+        if let Some(mut b) = blocker {
+            b.top -= drop;
+        }
+    }
+}
+
 /// Let the water push on every standing piece. Overloaded pieces lose health
 /// and lean downstream; at zero they give way and start `Collapsing`.
 fn wear_scenery(
@@ -954,7 +1016,7 @@ fn wear_scenery(
     mut q: Query<(Entity, &mut Breakable, &mut Transform)>,
 ) {
     for (entity, mut b, mut tf) in &mut q {
-        let (load, push) = water_load(&b.cells, &terrain.0, &water.depth, |c| water.current(c));
+        let (load, push) = water_load(&b.cells, &terrain.height, &water.depth, |c| water.current(c));
         if load <= b.strength {
             continue; // holding — and Bevy's change detection never sees a write
         }
@@ -1044,6 +1106,7 @@ fn collapse_scenery(mut commands: Commands, mut q: Query<(Entity, &mut Collapsin
         piece.try_remove::<Collapsing>();
         if let Fate::Topple { floats: true } = c.fate {
             let spin = if c.push.x >= 0.0 { 0.4 } else { -0.4 };
+            piece.try_remove::<Footing>(); // it floats now: `drift_debris` sets its height
             piece.try_insert(Debris { vel: Vec2::ZERO, age: 0.0, spin, lift: 0.3, scale: tf.scale });
         }
     }
@@ -1075,7 +1138,7 @@ fn drift_debris(
         } else {
             d.vel *= 0.85; // dragging on the ground
         }
-        let target_y = terrain.0[i] + depth + d.lift;
+        let target_y = terrain.height[i] + depth + d.lift;
         tf.translation.y += (target_y - tf.translation.y) * 0.1;
         tf.translation.x += d.vel.x * DT;
         tf.translation.z += d.vel.y * DT;
@@ -1368,5 +1431,33 @@ mod tests {
         for p in &pieces {
             assert!(p.center.x.abs() < (W as f32) * CELL / 2.0 && p.center.z.abs() < (D as f32) * CELL / 2.0);
         }
+    }
+
+    /// When the ground under a building drops, the building, its fall pose and
+    /// its dam all come down with it — once, not again every frame.
+    #[test]
+    fn scenery_follows_the_ground_down() {
+        let mut app = App::new();
+        app.insert_resource(Terrain::new(vec![20.0; W * D])).add_systems(Update, settle_scenery);
+        let cells = cells_near(Vec2::ZERO, CELL * 2.0);
+        let rest = Transform::from_xyz(0.0, 20.0, 0.0);
+        let fate = Fate::Topple { floats: false };
+        let id = app
+            .world_mut()
+            .spawn((
+                Footing::new(cells.clone(), &vec![20.0; W * D]),
+                Breakable::new(1.0, cells.clone(), rest, rest.translation, fate),
+                Blocker { cells: cells.clone(), top: 30.0 },
+                rest,
+            ))
+            .id();
+        app.world_mut().resource_mut::<Terrain>().height[cells[0]] = 13.0;
+        app.update();
+        app.world_mut().resource_mut::<Terrain>().set_changed();
+        app.update();
+        let e = app.world().entity(id);
+        assert_eq!(e.get::<Transform>().unwrap().translation.y, 13.0);
+        assert_eq!(e.get::<Breakable>().unwrap().pivot.y, 13.0);
+        assert_eq!(e.get::<Blocker>().unwrap().top, 23.0);
     }
 }

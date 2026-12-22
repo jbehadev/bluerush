@@ -31,6 +31,9 @@ use bevy::ui_widgets::Button;
 use std::collections::HashMap;
 
 use crate::level::{self, LoadedLevel, ObjectConfig, SourceConfig};
+use crate::terrain::{
+    build_terrain_mesh, ground_material, update_terrain_mesh, SurroundMesh, Terrain, TerrainMaterial, TerrainMesh,
+};
 use crate::scenery::{self, cells_near, wear, ActiveScenery, SceneryKind};
 use crate::surround;
 
@@ -90,6 +93,7 @@ const WALL_EXTRA_HEIGHT: f32 = 0.3; // the heaviest wall stands this much taller
 const PUMP_RATE: f32 = 3000.0; // water a pump moves per second (depth summed over its cells; the source is ~13000)
 const PUMP_R: i32 = 3; // intake/outlet patch radius in cells (a single cell would drain into a pit)
 const PUMP_MIN_LEN: f32 = CELL * 4.0; // a drag shorter than this (world units) doesn't place a pump
+const PUMP_HOUSING: Vec3 = Vec3::new(8.0, 6.0, 8.0); // size of the box at each end
 const PIPE_RADIUS: f32 = 1.5;
 const PIPE_CLEARANCE: f32 = 4.0; // how far the pipe runs above the highest ground along its route
 
@@ -129,10 +133,6 @@ const FOAM_WIDTH: f32 = 4.0; // water thinner than this (world units) can foam
 const FOAM_SPEED: (f32, f32) = (9.0, 22.0); // current (world units/sec): no foam → full foam
 const FOAM_SIZE: f32 = 3.0; // world units per foam-noise cell (size of the clumps)
 
-// Ground cover (see src/shaders/terrain.wesl).
-pub(crate) const GROUND_SAND_LINE: f32 = 0.18; // fraction of the height range below which ground is sand
-const GROUND_ROCK_SLOPE: f32 = 0.6; // normal.y below this (≈ 53° and steeper) is bare rock
-const GROUND_GRAIN: f32 = 0.10; // strength of the fine light/dark surface grain
 
 // Waterfalls. Steep water is normally hidden (it's the surface stretched up the
 // side of a block), but steep, fast water flowing *downhill* from wet ground is a
@@ -147,7 +147,7 @@ const FALL_FULL_DEPTH: f32 = 2.0; // lip water this deep (or more) makes a solid
 fn span() -> f32 {
     (W - 1) as f32 * CELL
 }
-fn half() -> f32 {
+pub(crate) fn half() -> f32 {
     span() * 0.5
 }
 pub(crate) fn idx(x: usize, z: usize) -> usize {
@@ -212,9 +212,6 @@ fn builtin_level() -> LoadedLevel {
 // State
 // ---------------------------------------------------------------------------
 
-#[derive(Resource)]
-pub(crate) struct Terrain(pub(crate) Vec<f32>);
-
 /// Path of the level yaml to load (from `config.yaml`), set by `FloodPlugin`.
 #[derive(Resource)]
 struct LevelPath(String);
@@ -236,15 +233,6 @@ struct LevelEntry {
 /// dropdown, consumed by `switch_level`).
 #[derive(Resource, Default)]
 struct PendingLevel(Option<usize>);
-
-/// Handle of the terrain mesh, kept so a level switch can rebuild it in place.
-#[derive(Resource)]
-struct TerrainMesh(Handle<Mesh>);
-
-/// Handle of the decorative land around the map (see `surround.rs`), rebuilt
-/// with the terrain so it always continues the current level's edge.
-#[derive(Resource)]
-struct SurroundMesh(Handle<Mesh>);
 
 /// Scan a directory for level yamls, labelled by their `name:` field (file
 /// stem if the yaml doesn't parse). Sorted by name for a stable dropdown.
@@ -344,34 +332,6 @@ impl MaterialExtension for WaterExt {
     }
 }
 
-/// The terrain's material: StandardMaterial lighting plus a fragment shader
-/// that paints ground cover — sand, grass, rock — by height, slope and noise.
-type TerrainMaterial = ExtendedMaterial<StandardMaterial, TerrainExt>;
-
-#[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
-struct TerrainExt {
-    #[uniform(100)]
-    settings: TerrainSettings,
-}
-
-/// GPU-side layout must match `struct TerrainSettings` in terrain.wesl.
-#[derive(ShaderType, Debug, Clone)]
-struct TerrainSettings {
-    wet_sand: Vec4,
-    sand: Vec4,
-    grass: Vec4,
-    dry_grass: Vec4,
-    rock: Vec4,
-    /// x = sand line, y = rock slope, z = grain strength, w = unused
-    params: Vec4,
-}
-
-impl MaterialExtension for TerrainExt {
-    fn fragment_shader() -> ShaderRef {
-        "embedded://BlueRush/shaders/terrain.wesl".into()
-    }
-}
-
 /// A weighted object that rests on the terrain and floats / gets carried once
 /// the water is deep enough to lift its weight.
 #[derive(Component)]
@@ -402,15 +362,33 @@ struct WallPiece {
     weight: f32,
     health: f32,       // 1 = sound, 0 = breached
     cells: Vec<usize>, // where it feels the water: its footprint and a ring around it
-    base: f32,         // world y of the cube's bottom
-    ground: f32,       // terrain height at its middle: water against it is measured from here
-    top: f32,          // world y of the undamaged cube's top
 }
 
 impl WallPiece {
     /// How high it dams above the ground right now: it wears down as it's damaged.
     fn dam(&self) -> f32 {
         wall_height(self.weight) * (1.0 - WALL_ERODE * (1.0 - self.health))
+    }
+
+    /// The ground at its middle: water against the piece is measured from here.
+    fn ground(&self, terrain: &[f32]) -> f32 {
+        ground_under(terrain, (self.a + self.b) * 0.5)
+    }
+
+    /// World y of the cube's bottom and top on the ground as it is now. It spans
+    /// the lowest to highest ground under the piece, so neighbouring pieces
+    /// overlap vertically with no gaps.
+    fn extent(&self, terrain: &[f32]) -> (f32, f32) {
+        let (g0, g1, gm) = (ground_under(terrain, self.a), ground_under(terrain, self.b), self.ground(terrain));
+        (g0.min(g1).min(gm) - 1.0, g0.max(g1).max(gm) + self.dam())
+    }
+
+    /// `tf` with the cube stood on the ground as it is now.
+    fn stand(&self, terrain: &[f32], mut tf: Transform) -> Transform {
+        let (base, top) = self.extent(terrain);
+        tf.translation.y = (base + top) * 0.5;
+        tf.scale.y = top - base;
+        tf
     }
 }
 
@@ -424,6 +402,25 @@ struct Pump {
     b: Vec2,
     intake: Vec<usize>,
     outlet: Vec<usize>,
+}
+
+/// A piece of a pump that stands on the ground at `at` (world x, z).
+#[derive(Component)]
+struct PumpFoot {
+    at: Vec2,
+    pipe_y: Option<f32>, // the upright pipe runs up to here; `None` for the housing
+}
+
+impl PumpFoot {
+    /// Where it goes on the ground as it is now.
+    fn stand(&self, terrain: &[f32]) -> Transform {
+        let g = ground_under(terrain, self.at);
+        let at = |y: f32| Vec3::new(self.at.x, y, self.at.y);
+        match self.pipe_y {
+            Some(top) => pipe_run(at(g), at(top)),
+            None => Transform::from_translation(at(g + PUMP_HOUSING.y * 0.5 - 1.0)).with_scale(PUMP_HOUSING),
+        }
+    }
 }
 
 /// An in-progress left-button drag with the block or pump tool. `start` is where the
@@ -563,31 +560,6 @@ fn weight_color(weight: f32) -> Color {
     Color::srgb(c, c * 0.9, c * 0.75)
 }
 
-/// Where `h` sits in `min..max`, as 0..1. A flat level (no range) is all 0.
-pub(crate) fn height_fraction(h: f32, min: f32, max: f32) -> f32 {
-    if max - min < 1e-3 { 0.0 } else { ((h - min) / (max - min)).clamp(0.0, 1.0) }
-}
-
-/// Terrain surface normal at grid cell (x, z), from its neighbours' heights.
-pub(crate) fn terrain_normal(t: &[f32], x: usize, z: usize) -> Vec3 {
-    let hl = t[idx(x.saturating_sub(1), z)];
-    let hr = t[idx((x + 1).min(W - 1), z)];
-    let hu = t[idx(x, z.saturating_sub(1))];
-    let hd = t[idx(x, (z + 1).min(D - 1))];
-    Vec3::new(hl - hr, 2.0 * CELL, hu - hd).normalize()
-}
-
-/// Terrain height at fractional cell (cx, cz), blended from the four corners
-/// around it — so a tree between grid points sits on the ground, not above it.
-pub(crate) fn ground_at(t: &[f32], cx: f32, cz: f32) -> f32 {
-    let x0 = (cx.floor() as usize).min(W - 2);
-    let z0 = (cz.floor() as usize).min(D - 2);
-    let (fx, fz) = (cx - x0 as f32, cz - z0 as f32);
-    let top = t[idx(x0, z0)] * (1.0 - fx) + t[idx(x0 + 1, z0)] * fx;
-    let bottom = t[idx(x0, z0 + 1)] * (1.0 - fx) + t[idx(x0 + 1, z0 + 1)] * fx;
-    top * (1.0 - fz) + bottom * fz
-}
-
 /// GLSL-style smoothstep: 0 below `e0`, 1 above `e1`, smooth in between.
 pub(crate) fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
@@ -677,6 +649,12 @@ pub(crate) fn cell_of(pos: Vec2) -> (usize, usize) {
     let gx = (((pos.x + off) / CELL).round() as i32).clamp(0, W as i32 - 1) as usize;
     let gz = (((pos.y + off) / CELL).round() as i32).clamp(0, D as i32 - 1) as usize;
     (gx, gz)
+}
+
+/// Ground height of the cell under world (x, z).
+fn ground_under(terrain: &[f32], p: Vec2) -> f32 {
+    let (gx, gz) = cell_of(p);
+    terrain[idx(gx, gz)]
 }
 
 /// Height of the visible surface (terrain, plus any water on it) at world (x, z),
@@ -796,11 +774,9 @@ fn spawn_wall(
     let len = a.distance(b);
     let dir = (b - a) / len.max(1e-6);
     let thick = obj_footprint(weight);
-    let h = wall_height(weight);
     let rot = Quat::from_rotation_y(-dir.y.atan2(dir.x)); // local +X → along the wall
     let n = (len / (CELL * 2.0)).ceil().max(1.0) as usize;
     let seg = len / n as f32;
-    let ground = |p: Vec2| { let (gx, gz) = cell_of(p); terrain[idx(gx, gz)] };
     let material = materials.add(weight_color(weight));
 
     commands
@@ -810,23 +786,16 @@ fn spawn_wall(
                 let s0 = a + dir * (seg * k as f32);
                 let s1 = s0 + dir * seg;
                 let mid = (s0 + s1) * 0.5;
-                // Span the lowest to highest ground under this piece, so
-                // neighbouring pieces overlap vertically with no gaps.
-                let (g0, g1, gm) = (ground(s0), ground(s1), ground(mid));
-                let base = g0.min(g1).min(gm) - 1.0;
-                let top = g0.max(g1).max(gm) + h;
                 let reach = seg.max(thick) * 0.5 + CELL * 1.5;
-                parent.spawn((
-                    WallPiece { a: s0, b: s1, weight, health: 1.0, cells: cells_near(mid, reach), base, ground: gm, top },
-                    Mesh3d(cube.clone()),
-                    MeshMaterial3d(material.clone()),
-                    Transform {
-                        translation: Vec3::new(mid.x, (base + top) * 0.5, mid.y),
-                        rotation: rot,
-                        // A hair longer than the piece so neighbours overlap (no seams).
-                        scale: Vec3::new(seg + 0.5, top - base, thick),
-                    },
-                ));
+                let piece = WallPiece { a: s0, b: s1, weight, health: 1.0, cells: cells_near(mid, reach) };
+                // A hair longer than the piece so neighbours overlap (no seams).
+                let tf = Transform {
+                    translation: Vec3::new(mid.x, 0.0, mid.y),
+                    rotation: rot,
+                    scale: Vec3::new(seg + 0.5, 1.0, thick),
+                };
+                let tf = piece.stand(terrain, tf);
+                parent.spawn((piece, Mesh3d(cube.clone()), MeshMaterial3d(material.clone()), tf));
             }
         });
 }
@@ -867,7 +836,7 @@ fn spawn_pump(
     a: Vec2,
     b: Vec2,
 ) {
-    let ground = |p: Vec2| { let (gx, gz) = cell_of(p); terrain[idx(gx, gz)] };
+    let ground = |p: Vec2| ground_under(terrain, p);
     let steps = (a.distance(b) / CELL).ceil().max(1.0) as usize;
     let peak = (0..=steps)
         .map(|k| ground(a.lerp(b, k as f32 / steps as f32)))
@@ -887,7 +856,6 @@ fn spawn_pump(
         ..default()
     });
     let at = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
-    let box_size = Vec3::new(8.0, 6.0, 8.0);
 
     commands
         .spawn((
@@ -897,17 +865,12 @@ fn spawn_pump(
         ))
         .with_children(|parent| {
             for p in [a, b] {
-                let g = ground(p);
-                parent.spawn((
-                    Mesh3d(assets.cube.clone()),
-                    MeshMaterial3d(housing.clone()),
-                    Transform::from_translation(at(p, g + box_size.y * 0.5 - 1.0)).with_scale(box_size),
-                ));
-                parent.spawn((
-                    Mesh3d(assets.pipe.clone()),
-                    MeshMaterial3d(pipe.clone()),
-                    pipe_run(at(p, g), at(p, peak + PIPE_RADIUS)),
-                ));
+                let foot = PumpFoot { at: p, pipe_y: None };
+                let tf = foot.stand(terrain);
+                parent.spawn((foot, Mesh3d(assets.cube.clone()), MeshMaterial3d(housing.clone()), tf));
+                let riser = PumpFoot { at: p, pipe_y: Some(peak + PIPE_RADIUS) };
+                let tf = riser.stand(terrain);
+                parent.spawn((riser, Mesh3d(assets.pipe.clone()), MeshMaterial3d(pipe.clone()), tf));
             }
             parent.spawn((Mesh3d(assets.pipe.clone()), MeshMaterial3d(pipe), pipe_run(at(a, peak), at(b, peak))));
         });
@@ -1013,12 +976,14 @@ impl Plugin for FloodPlugin {
                     run_pumps,
                     build_obstacles,
                     wear_walls,
+                    settle_built,
                     step_flow,
                     step_ripples,
                     object_physics,
                     object_collision,
                     sync_objects,
                     update_water_mesh,
+                    update_terrain_mesh,
                 )
                     .chain(),
             );
@@ -1093,24 +1058,12 @@ fn setup(
             l
         }
     };
-    let terrain = loaded.heights;
+    let terrain = Terrain::new(loaded.heights);
     let terrain_mesh = meshes.add(build_terrain_mesh(&terrain));
     commands.insert_resource(TerrainMesh(terrain_mesh.clone()));
     let surround_mesh = meshes.add(surround::build_surround_mesh(&terrain));
     commands.insert_resource(SurroundMesh(surround_mesh.clone()));
-    let terrain_material = terrain_materials.add(TerrainMaterial {
-        base: StandardMaterial { perceptual_roughness: 0.95, ..default() },
-        extension: TerrainExt {
-            settings: TerrainSettings {
-                wet_sand: linear_vec4(Color::srgb(0.55, 0.45, 0.32)),
-                sand: linear_vec4(Color::srgb(0.80, 0.68, 0.48)),
-                grass: linear_vec4(Color::srgb(0.30, 0.46, 0.20)),
-                dry_grass: linear_vec4(Color::srgb(0.56, 0.55, 0.30)),
-                rock: linear_vec4(Color::srgb(0.47, 0.43, 0.39)),
-                params: Vec4::new(GROUND_SAND_LINE, GROUND_ROCK_SLOPE, GROUND_GRAIN, 0.0),
-            },
-        },
-    });
+    let terrain_material = terrain_materials.add(ground_material());
     commands.spawn((Mesh3d(terrain_mesh), MeshMaterial3d(terrain_material.clone()), Transform::IDENTITY));
     // The land past the map edge shares the ground-cover material. It's far
     // outside the shadow cascades, so it needn't cast shadows.
@@ -1169,7 +1122,7 @@ fn setup(
     for obj in &loaded.objects {
         let cx = obj.x * (W - 1) as f32;
         let cz = obj.z * (D - 1) as f32;
-        spawn_object(&mut commands, cube.clone(), &mut materials, &terrain,
+        spawn_object(&mut commands, cube.clone(), &mut materials, &terrain.height,
             cell_to_world(cx, cz), obj.weight);
     }
 
@@ -1187,7 +1140,7 @@ fn setup(
     });
 
     commands.insert_resource(ActiveScenery(loaded.scenery.clone()));
-    commands.insert_resource(Terrain(terrain));
+    commands.insert_resource(terrain);
     commands.insert_resource(water);
     commands.insert_resource(WaterMesh(water_handle));
     let pipe = meshes.add(Cylinder::new(1.0, 1.0));
@@ -1213,7 +1166,7 @@ fn build_obstacles(
     // Standing scenery (buildings, ruin walls): raise each cell up to its top.
     for b in &blockers {
         for &c in &b.cells {
-            obstacle.0[c] = obstacle.0[c].max(b.top - terrain.0[c]);
+            obstacle.0[c] = obstacle.0[c].max(b.top - terrain.height[c]);
         }
     }
     // Walls always dam: raise every cell whose centre lies inside the wall's
@@ -1310,18 +1263,18 @@ fn wear_walls(
     obstacle: Res<Obstacle>,
     assets: Res<ObjectAssets>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut pieces: Query<(Entity, &mut WallPiece, &mut Transform)>,
+    mut pieces: Query<(Entity, &mut WallPiece)>,
 ) {
     if paused.0 || pieces.is_empty() {
         return;
     }
     // The floor the water stands on, walls included: water level with a wall's
     // crest on both sides pushes evenly, so a wall in a calm lake holds.
-    let floor: Vec<f32> = terrain.0.iter().zip(&obstacle.0).map(|(t, o)| t + o).collect();
-    for (entity, mut piece, mut tf) in &mut pieces {
+    let floor: Vec<f32> = terrain.height.iter().zip(&obstacle.0).map(|(t, o)| t + o).collect();
+    for (entity, mut piece) in &mut pieces {
         // Only water piled up counts: water running along a wall doesn't wear it.
         // Water pouring over the top does — it's piled higher than the crest.
-        let mut load = wall_head(&piece.cells, &floor, &water.depth, piece.ground);
+        let mut load = wall_head(&piece.cells, &floor, &water.depth, piece.ground(&terrain.height));
         // Water pouring over the top scours it as hard as water piled to its full
         // height — even when the far side has flooded too and the head is small.
         if wall_overtopped(&piece.cells, &obstacle.0, &water.depth, |c| water.current(c).length()) {
@@ -1334,15 +1287,30 @@ fn wear_walls(
         }
         piece.health = wear(piece.health, load, strength, DT);
         if piece.health > 0.0 {
-            let top = piece.top - (wall_height(piece.weight) - piece.dam());
-            tf.translation.y = (piece.base + top) * 0.5;
-            tf.scale.y = top - piece.base;
-            continue;
+            continue; // `settle_built` draws it lower
         }
         // Breached. `try_despawn`: a level switch this frame may already have removed it.
         commands.entity(entity).try_despawn();
         let chunk = (piece.weight * WALL_CHUNK).max(WEIGHTS[0]);
-        spawn_object(&mut commands, assets.cube.clone(), &mut materials, &terrain.0, (piece.a + piece.b) * 0.5, chunk);
+        spawn_object(&mut commands, assets.cube.clone(), &mut materials, &terrain.height, (piece.a + piece.b) * 0.5, chunk);
+    }
+}
+
+/// Keep walls and pumps standing on the ground as it changes under them (and
+/// draw worn walls lower). `set_if_neq` leaves a transform that hasn't moved alone.
+fn settle_built(
+    terrain: Res<Terrain>,
+    mut pieces: Query<(&WallPiece, &mut Transform), Without<PumpFoot>>,
+    mut feet: Query<(&PumpFoot, &mut Transform), Without<WallPiece>>,
+) {
+    for (piece, mut tf) in &mut pieces {
+        let stood = piece.stand(&terrain.height, *tf);
+        tf.set_if_neq(stood);
+    }
+    if terrain.is_changed() {
+        for (foot, mut tf) in &mut feet {
+            tf.set_if_neq(foot.stand(&terrain.height));
+        }
     }
 }
 
@@ -1420,7 +1388,7 @@ fn handle_click(
     }
     let Ok(window) = windows.single() else { return };
     let Ok((camera, cam_t)) = cameras.single() else { return };
-    let hit = cursor_hit(window, camera, cam_t, &terrain.0, &water);
+    let hit = cursor_hit(window, camera, cam_t, &terrain.height, &water);
 
     // Block and pump tools: the press only remembers where the drag began; the
     // release decides — for blocks a short drag drops one block and a long one
@@ -1438,13 +1406,13 @@ fn handle_click(
                 let end = drag.last;
                 match *tool {
                     SelectedTool::Object(w) if start.distance(end) < wall_min_len(w) => {
-                        spawn_object(&mut commands, assets.cube.clone(), &mut materials, &terrain.0, start, w);
+                        spawn_object(&mut commands, assets.cube.clone(), &mut materials, &terrain.height, start, w);
                     }
                     SelectedTool::Object(w) => {
-                        spawn_wall(&mut commands, assets.cube.clone(), &mut materials, &terrain.0, start, end, w);
+                        spawn_wall(&mut commands, assets.cube.clone(), &mut materials, &terrain.height, start, end, w);
                     }
                     SelectedTool::Pump if start.distance(end) >= PUMP_MIN_LEN => {
-                        spawn_pump(&mut commands, &assets, &mut materials, &terrain.0, start, end);
+                        spawn_pump(&mut commands, &assets, &mut materials, &terrain.height, start, end);
                     }
                     _ => {} // a pump drag too short to tell intake from outlet
                 }
@@ -1951,14 +1919,15 @@ fn switch_level(
         }
     };
 
-    if let Err(e) = meshes.insert(terrain_mesh.0.id(), build_terrain_mesh(&loaded.heights)) {
+    let land = Terrain::new(loaded.heights);
+    if let Err(e) = meshes.insert(terrain_mesh.0.id(), build_terrain_mesh(&land)) {
         eprintln!("Failed to swap terrain mesh: {e} — keeping the current level");
         return;
     }
-    if let Err(e) = meshes.insert(surround_mesh.0.id(), surround::build_surround_mesh(&loaded.heights)) {
+    if let Err(e) = meshes.insert(surround_mesh.0.id(), surround::build_surround_mesh(&land)) {
         eprintln!("Failed to swap surround mesh: {e}");
     }
-    terrain.0 = loaded.heights;
+    *terrain = land;
 
     water.depth.iter_mut().for_each(|v| *v = 0.0);
     water.ripple.iter_mut().for_each(|v| *v = 0.0);
@@ -1969,12 +1938,12 @@ fn switch_level(
     for entity in objects.iter().chain(built.iter()) {
         commands.entity(entity).despawn();
     }
-    // The new terrain + scenery list trigger `scenery::rebuild_scenery`.
+    // The new `source` below + scenery list trigger `scenery::rebuild_scenery`.
     scenery.0 = loaded.scenery.clone();
     for obj in &loaded.objects {
         let cx = obj.x * (W - 1) as f32;
         let cz = obj.z * (D - 1) as f32;
-        spawn_object(&mut commands, assets.cube.clone(), &mut materials, &terrain.0,
+        spawn_object(&mut commands, assets.cube.clone(), &mut materials, &terrain.height,
             cell_to_world(cx, cz), obj.weight);
     }
 
@@ -2036,7 +2005,7 @@ fn object_physics(
     if paused.0 {
         return;
     }
-    let t = &terrain.0;
+    let t = &terrain.height;
     let d = &water.depth;
     let bound = half() - CELL;
 
@@ -2153,9 +2122,9 @@ fn draw_placement_cursor(
 ) {
     let Ok(window) = windows.single() else { return };
     let Ok((camera, cam_t)) = cameras.single() else { return };
-    let Some(hit) = cursor_hit(window, camera, cam_t, &terrain.0, &water) else { return };
+    let Some(hit) = cursor_hit(window, camera, cam_t, &terrain.height, &water) else { return };
     let (gx, gz) = cell_of(Vec2::new(hit.x, hit.z));
-    let ground = terrain.0[idx(gx, gz)];
+    let ground = terrain.height[idx(gx, gz)];
 
     let mut edge = |a: Vec3, b: Vec3, c: Color| {
         gizmos.line(a, b, c);
@@ -2172,7 +2141,7 @@ fn draw_placement_cursor(
             let side = dir.perp() * obj_footprint(w) * 0.5;
             let h = wall_height(w);
             let col = Color::srgb(1.0, 0.95, 0.30);
-            let ground = |p: Vec2| { let (gx, gz) = cell_of(p); terrain.0[idx(gx, gz)] };
+            let ground = |p: Vec2| { let (gx, gz) = cell_of(p); terrain.height[idx(gx, gz)] };
             let corners = [a - side, b - side, b + side, a + side];
             let at = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
             for k in 0..4 {
@@ -2244,7 +2213,7 @@ fn draw_placement_cursor(
             let end = Vec2::new(hit.x, hit.z);
             let start = drag.start.unwrap_or(end);
             let s = (PUMP_R as f32 + 0.5) * CELL;
-            let at = |p: Vec2| { let (gx, gz) = cell_of(p); Vec3::new(p.x, terrain.0[idx(gx, gz)] + 0.5, p.y) };
+            let at = |p: Vec2| { let (gx, gz) = cell_of(p); Vec3::new(p.x, terrain.height[idx(gx, gz)] + 0.5, p.y) };
             let mut square = |c: Vec2| {
                 let k = [Vec2::new(-s, -s), Vec2::new(s, -s), Vec2::new(s, s), Vec2::new(-s, s)];
                 for n in 0..4 {
@@ -2341,14 +2310,20 @@ fn storm_intensity(secs: f32) -> f32 {
     RAIN_START + (1.0 - RAIN_START) * smoothstep(0.0, RAIN_RAMP_SECS, secs)
 }
 
-/// Press R to drain all the water (the source then refills it from empty).
-/// R drains all the water and restarts the storm from a light shower.
-fn drain_on_key(keys: Res<ButtonInput<KeyCode>>, mut water: ResMut<Water>, mut storm: ResMut<Storm>) {
+/// R drains all the water, puts the land back as it was, and restarts the
+/// storm from a light shower.
+fn drain_on_key(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut water: ResMut<Water>,
+    mut storm: ResMut<Storm>,
+    mut terrain: ResMut<Terrain>,
+) {
     if keys.just_pressed(KeyCode::KeyR) {
         storm.elapsed = 0.0;
         water.depth.iter_mut().for_each(|d| *d = 0.0);
         water.ripple.iter_mut().for_each(|r| *r = 0.0);
         water.rvel.iter_mut().for_each(|v| *v = 0.0);
+        terrain.restore();
     }
 }
 
@@ -2412,7 +2387,7 @@ fn step_flow(terrain: Res<Terrain>, obstacle: Res<Obstacle>, paused: Res<Paused>
         return;
     }
     // Effective floor = terrain raised by any grounded-object obstacle.
-    let floor: Vec<f32> = terrain.0.iter().zip(&obstacle.0).map(|(t, o)| t + o).collect();
+    let floor: Vec<f32> = terrain.height.iter().zip(&obstacle.0).map(|(t, o)| t + o).collect();
 
     // Accumulate the net water movement (current) per cell across all iterations.
     let mut flow = vec![Vec2::ZERO; W * D];
@@ -2527,7 +2502,7 @@ fn step_ripples(paused: Res<Paused>, mut water: ResMut<Water>) {
 }
 
 /// A colour as linear RGBA, the space shaders do their maths in.
-fn linear_vec4(c: Color) -> Vec4 {
+pub(crate) fn linear_vec4(c: Color) -> Vec4 {
     let l = c.to_linear();
     Vec4::new(l.red, l.green, l.blue, l.alpha)
 }
@@ -2542,7 +2517,7 @@ fn update_water_mesh(
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let Some(mut mesh) = meshes.get_mut(handle.0.id()) else { return };
-    let t = &terrain.0;
+    let t = &terrain.height;
     let obs = &obstacle.0;
     let d = &water.depth;
     let off = half();
@@ -2620,44 +2595,6 @@ fn update_water_mesh(
     mesh.insert_indices(Indices::U32(indices));
 }
 
-/// Build the static terrain mesh (full grid, slope-shaded normals).
-fn build_terrain_mesh(t: &[f32]) -> Mesh {
-    let off = half();
-    let mut positions = vec![[0.0f32; 3]; W * D];
-    let mut normals = vec![[0.0f32, 1.0, 0.0]; W * D];
-    // UV_0 isn't a texture coordinate: x carries the height as 0 (lowest) .. 1
-    // (highest) of this level's range, so terrain.wesl can put sand low and
-    // grass high on any heightmap.
-    let mut uvs = vec![[0.0f32; 2]; W * D];
-    let min_h = t.iter().copied().fold(f32::INFINITY, f32::min);
-    let max_h = t.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    for z in 0..D {
-        for x in 0..W {
-            let i = idx(x, z);
-            positions[i] = [x as f32 * CELL - off, t[i], z as f32 * CELL - off];
-            let n = terrain_normal(t, x, z);
-            normals[i] = [n.x, n.y, n.z];
-            uvs[i] = [height_fraction(t[i], min_h, max_h), 0.0];
-        }
-    }
-    let mut indices: Vec<u32> = Vec::with_capacity((W - 1) * (D - 1) * 6);
-    for z in 0..D - 1 {
-        for x in 0..W - 1 {
-            let v00 = idx(x, z) as u32;
-            let v10 = idx(x + 1, z) as u32;
-            let v01 = idx(x, z + 1) as u32;
-            let v11 = idx(x + 1, z + 1) as u32;
-            indices.extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
-        }
-    }
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    mesh.insert_indices(Indices::U32(indices));
-    mesh
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2730,7 +2667,7 @@ mod tests {
     }
 
     fn wall_piece(weight: f32, health: f32) -> WallPiece {
-        WallPiece { a: Vec2::ZERO, b: Vec2::X, weight, health, cells: vec![], base: 0.0, ground: 0.0, top: 0.0 }
+        WallPiece { a: Vec2::ZERO, b: Vec2::X, weight, health, cells: vec![] }
     }
 
     #[test]
@@ -2814,15 +2751,6 @@ mod tests {
             assert!(now >= prev, "never eases off while building");
             prev = now;
         }
-    }
-
-    #[test]
-    fn height_fraction_spans_the_level_range() {
-        assert_eq!(height_fraction(10.0, 10.0, 50.0), 0.0);
-        assert_eq!(height_fraction(50.0, 10.0, 50.0), 1.0);
-        assert_eq!(height_fraction(30.0, 10.0, 50.0), 0.5);
-        // A flat level has no range: everything is "lowest" (sand), not NaN.
-        assert_eq!(height_fraction(7.0, 7.0, 7.0), 0.0);
     }
 
     #[test]
