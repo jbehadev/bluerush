@@ -15,12 +15,13 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
-use crate::flood::{half, idx, linear_vec4, CELL, D, W};
+use crate::flood::{half, idx, linear_vec4, smoothstep, CELL, D, W};
 
 // Ground cover (see src/shaders/terrain.wesl).
 pub(crate) const GROUND_SAND_LINE: f32 = 0.18; // fraction of the height range below which ground is sand
 const GROUND_ROCK_SLOPE: f32 = 0.6; // normal.y below this (≈ 53° and steeper) is bare rock
 const GROUND_GRAIN: f32 = 0.10; // strength of the fine light/dark surface grain
+const BARE_SOIL: (f32, f32) = (0.3, 1.5); // ground moved this far (up or down): grass starts to go → all bare soil
 const MESH_FRAMES: u32 = 6; // a changing ground is redrawn every this many frames (~10×/sec)
 
 /// The ground: one height per grid cell.
@@ -80,6 +81,7 @@ pub(crate) struct TerrainSettings {
     grass: Vec4,
     dry_grass: Vec4,
     rock: Vec4,
+    soil: Vec4,
     /// x = sand line, y = rock slope, z = grain strength, w = unused
     params: Vec4,
 }
@@ -101,6 +103,7 @@ pub(crate) fn ground_material() -> TerrainMaterial {
                 grass: linear_vec4(Color::srgb(0.30, 0.46, 0.20)),
                 dry_grass: linear_vec4(Color::srgb(0.56, 0.55, 0.30)),
                 rock: linear_vec4(Color::srgb(0.47, 0.43, 0.39)),
+                soil: linear_vec4(Color::srgb(0.41, 0.30, 0.20)),
                 params: Vec4::new(GROUND_SAND_LINE, GROUND_ROCK_SLOPE, GROUND_GRAIN, 0.0),
             },
         },
@@ -139,7 +142,8 @@ fn surface(t: &Terrain) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>) {
     let mut normals = vec![[0.0f32, 1.0, 0.0]; W * D];
     // UV_0 isn't a texture coordinate: x carries the height as 0 (lowest) .. 1
     // (highest) of this level's range, so terrain.wesl can put sand low and
-    // grass high on any heightmap.
+    // grass high on any heightmap. y is how bare erosion has left the ground,
+    // as 0 .. -1 (the surround land uses y > 0 for its own purpose).
     let mut uvs = vec![[0.0f32; 2]; W * D];
     for z in 0..D {
         for x in 0..W {
@@ -147,7 +151,7 @@ fn surface(t: &Terrain) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>) {
             let h = t.height[i];
             positions[i] = [x as f32 * CELL - off, h, z as f32 * CELL - off];
             normals[i] = terrain_normal(&t.height, x, z).to_array();
-            uvs[i] = [t.fraction(h), 0.0];
+            uvs[i] = [t.fraction(h), -smoothstep(BARE_SOIL.0, BARE_SOIL.1, (h - t.original[i]).abs())];
         }
     }
     (positions, normals, uvs)

@@ -60,6 +60,7 @@ objects:                # starting blocks (optional)
   - { x: 0.71, z: 0.50, weight: 4000.0 }   # heavy — dams the stream
   - { x: 0.31, z: 0.34, weight: 150.0 }    # light — washes away
 scenery: [trees, city]  # scenery sets (optional — default [trees], [] = bare land)
+erosion: 0.15           # optional: how easily water wears the ground away (0 = never, 1 = loose soil)
 ```
 
 **Scenery sets** dress the land automatically from the terrain shape — you
@@ -74,6 +75,14 @@ don't place them by hand:
 The same terrain always gives the same layout. The **SCENERY** buttons in the
 toolbar toggle each set live. For now scenery is decoration — water flows
 through it.
+
+**Erosion.** Fast, shallow water digs up the ground, carries the soil along and
+drops it where it slows down; banks cut too steep slump. `erosion` sets how soft
+the ground is. The default (0.15) is firm: a big flood scars the land but the
+level keeps its shape. At 1 a dam of earth washes out within a minute of water
+going over it (see the Earth Dam level). Cliffs you paint (steeper than about
+53°) are rock and never wear, ground under walls, blocks and buildings is
+shielded, and R puts the land back.
 
 **Map-wide rain.** Set `map_rain` and the storm rains on the whole map, not
 just the cloud's patch: rain runs off the hills, gathers in the valleys and

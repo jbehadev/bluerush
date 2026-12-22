@@ -30,6 +30,7 @@ use bevy::ui::Pressed;
 use bevy::ui_widgets::Button;
 use std::collections::HashMap;
 
+use crate::erosion::{self, Soil};
 use crate::level::{self, LoadedLevel, ObjectConfig, SourceConfig};
 use crate::terrain::{
     build_terrain_mesh, ground_material, update_terrain_mesh, SurroundMesh, Terrain, TerrainMaterial, TerrainMesh,
@@ -181,7 +182,7 @@ fn terrain_height(x: usize, z: usize) -> f32 {
 /// Containing rim along the left/right/back edges so water visibly can't
 /// escape the map. The front edge (z = D-1) stays open — it's the drain.
 /// Shared by the built-in valley and the level-generator tests.
-fn edge_rim(x: usize, z: usize) -> f32 {
+pub(crate) fn edge_rim(x: usize, z: usize) -> f32 {
     let edge = (x.min(W - 1 - x) as f32).min(z as f32);
     let rim_t = (1.0 - edge / RIM_WIDTH).clamp(0.0, 1.0);
     rim_t * rim_t * RIM_HEIGHT
@@ -205,6 +206,7 @@ fn builtin_level() -> LoadedLevel {
             ObjectConfig { x: fx(channel_center(2 * D / 3)), z: fz(2 * D / 3), weight: 800.0 },
         ],
         scenery: vec![SceneryKind::Trees, SceneryKind::City],
+        erosion: level::DEFAULT_EROSION,
     }
 }
 
@@ -271,7 +273,7 @@ pub(crate) struct Source {
 
 impl Source {
     /// Resolve a level's source from map fractions to grid cells.
-    fn from_config(c: &SourceConfig) -> Self {
+    pub(crate) fn from_config(c: &SourceConfig) -> Self {
         Source {
             x: (c.x * (W - 1) as f32).round().clamp(0.0, (W - 1) as f32) as usize,
             z: (c.z * (D - 1) as f32).round().clamp(0.0, (D - 1) as f32) as usize,
@@ -289,7 +291,7 @@ pub(crate) struct Water {
     rvel: Vec<f32>,
     /// Net water movement at each cell this frame (the local current), used to
     /// carry floating objects.
-    flow: Vec<Vec2>,
+    pub(crate) flow: Vec<Vec2>,
 }
 
 impl Water {
@@ -451,7 +453,7 @@ pub(crate) struct Blocker {
 /// Per-cell extra floor height contributed by grounded objects. Raises the
 /// effective terrain in the flow so water dams behind and diverts around them.
 #[derive(Resource)]
-struct Obstacle(Vec<f32>);
+pub(crate) struct Obstacle(pub(crate) Vec<f32>);
 
 /// The active tool: drop an object of the chosen weight, or pour water.
 #[derive(Resource, Clone, Copy, PartialEq)]
@@ -978,6 +980,7 @@ impl Plugin for FloodPlugin {
                     wear_walls,
                     settle_built,
                     step_flow,
+                    erosion::step_erosion,
                     step_ripples,
                     object_physics,
                     object_collision,
@@ -1140,6 +1143,7 @@ fn setup(
     });
 
     commands.insert_resource(ActiveScenery(loaded.scenery.clone()));
+    commands.insert_resource(Soil::new(loaded.erosion));
     commands.insert_resource(terrain);
     commands.insert_resource(water);
     commands.insert_resource(WaterMesh(water_handle));
@@ -1739,7 +1743,7 @@ fn setup_ui(mut commands: Commands, library: Res<LevelLibrary>) {
             scenery::spawn_panel_section(panel);
 
             panel.spawn((
-                Text::new("[Space] pause\n[R] drain + calm storm\n[F] flood"),
+                Text::new("[Space] pause\n[R] drain + reset land\n[F] flood"),
                 TextFont { font_size: FontSize::Px(11.0), ..default() },
                 TextColor(Color::srgb(0.65, 0.66, 0.72)),
                 Node { margin: UiRect::top(Val::Px(8.0)), ..default() },
@@ -1894,7 +1898,7 @@ fn handle_level_option(
 fn switch_level(
     mut pending: ResMut<PendingLevel>,
     library: Res<LevelLibrary>,
-    mut terrain: ResMut<Terrain>,
+    (mut terrain, mut soil): (ResMut<Terrain>, ResMut<Soil>),
     mut water: ResMut<Water>,
     mut source: ResMut<Source>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -1928,6 +1932,7 @@ fn switch_level(
         eprintln!("Failed to swap surround mesh: {e}");
     }
     *terrain = land;
+    *soil = Soil::new(loaded.erosion);
 
     water.depth.iter_mut().for_each(|v| *v = 0.0);
     water.ripple.iter_mut().for_each(|v| *v = 0.0);
@@ -2317,6 +2322,7 @@ fn drain_on_key(
     mut water: ResMut<Water>,
     mut storm: ResMut<Storm>,
     mut terrain: ResMut<Terrain>,
+    mut soil: ResMut<Soil>,
 ) {
     if keys.just_pressed(KeyCode::KeyR) {
         storm.elapsed = 0.0;
@@ -2324,6 +2330,7 @@ fn drain_on_key(
         water.ripple.iter_mut().for_each(|r| *r = 0.0);
         water.rvel.iter_mut().for_each(|v| *v = 0.0);
         terrain.restore();
+        soil.clear();
     }
 }
 
@@ -2368,18 +2375,33 @@ pub(crate) fn predict_wet(terrain: &[f32], source: &Source, secs: f32) -> Vec<bo
     let mut depth = vec![0.0; W * D];
     let mut flow = vec![Vec2::ZERO; W * D];
     for frame in 0..(secs / DT) as usize {
-        let (r, rate) = rain_patch(source);
-        let mult = storm_intensity(frame as f32 * DT);
-        pour(&mut depth, source.x, source.z, r, rate * mult * DT);
-        rain_on_map(&mut depth, source, mult * DT);
-        for _ in 0..FLOW_ITERS {
-            flow_iteration(&mut depth, terrain, W, D, &mut flow);
-        }
-        for x in 0..W {
-            depth[idx(x, D - 1)] = 0.0; // the front edge drains, as in `step_flow`
-        }
+        storm_frame(&mut depth, terrain, source, frame as f32 * DT, &mut flow);
     }
     depth.iter().map(|&d| d > WET).collect()
+}
+
+/// One frame of a Flood-pattern storm, `secs` in: rain, then flow. For running
+/// the water without the game around it (`predict_wet`, tests).
+pub(crate) fn storm_frame(depth: &mut [f32], floor: &[f32], source: &Source, secs: f32, flow: &mut [Vec2]) {
+    let (r, rate) = rain_patch(source);
+    let mult = storm_intensity(secs);
+    pour(depth, source.x, source.z, r, rate * mult * DT);
+    rain_on_map(depth, source, mult * DT);
+    flow_frame(depth, floor, flow);
+}
+
+/// One frame of flow over `floor`. `flow` comes back as the net water movement
+/// (the current) at each cell.
+fn flow_frame(depth: &mut [f32], floor: &[f32], flow: &mut [Vec2]) {
+    flow.fill(Vec2::ZERO);
+    for _ in 0..FLOW_ITERS {
+        flow_iteration(depth, floor, W, D, flow);
+    }
+    // Outflow: water reaching the low front edge runs off, so the channel keeps
+    // a sustained downhill current instead of pooling to a standstill.
+    for x in 0..W {
+        depth[idx(x, D - 1)] = 0.0;
+    }
 }
 
 fn step_flow(terrain: Res<Terrain>, obstacle: Res<Obstacle>, paused: Res<Paused>, mut water: ResMut<Water>) {
@@ -2389,19 +2411,8 @@ fn step_flow(terrain: Res<Terrain>, obstacle: Res<Obstacle>, paused: Res<Paused>
     // Effective floor = terrain raised by any grounded-object obstacle.
     let floor: Vec<f32> = terrain.height.iter().zip(&obstacle.0).map(|(t, o)| t + o).collect();
 
-    // Accumulate the net water movement (current) per cell across all iterations.
-    let mut flow = vec![Vec2::ZERO; W * D];
-    for _ in 0..FLOW_ITERS {
-        flow_iteration(&mut water.depth, &floor, W, D, &mut flow);
-    }
-
-    // Outflow: water reaching the low front edge runs off, so the channel keeps
-    // a sustained downhill current instead of pooling to a standstill.
-    for x in 0..W {
-        water.depth[idx(x, D - 1)] = 0.0;
-    }
-
-    water.flow = flow;
+    let water = &mut *water; // one borrow of the resource, so its fields can be lent out separately
+    flow_frame(&mut water.depth, &floor, &mut water.flow);
 }
 
 /// One pass of the flow on a `w` × `d` grid: every column sends water to its
@@ -2984,7 +2995,7 @@ mod tests {
         scenery: Vec<SceneryKind>,
     ) {
         let heights = (0..W * D).map(|i| h(i % W, i / W)).collect();
-        let level = LoadedLevel { name: name.into(), heights, source, objects, scenery };
+        let level = LoadedLevel { name: name.into(), heights, source, objects, scenery, erosion: level::DEFAULT_EROSION };
         level::write_template(path, &level, W, D).unwrap();
     }
 

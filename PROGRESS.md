@@ -845,7 +845,31 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
 - Tests: 73 (+4: pumping conserves water, can't take more than the intake holds, a dry pump
   moves nothing, patches clip to the map).
 
+### Session 37 (Erosion + the Earth Dam level)
+- **Refactor first** — new `src/terrain.rs` owns the ground: `Terrain { height, original, min, max }`,
+  its mesh and its material. `Terrain` can now change any frame, so `rebuild_scenery` and
+  `place_cloud` watch `Source` instead (only a level load writes it). Walls and pumps look the
+  ground up instead of remembering it (`settle_built`); scenery has a `Footing` and follows the
+  ground down (`settle_scenery`).
+- **`src/erosion.rs`** — after the flow each frame: dig where *stream power* (current × surface
+  slope, weaker in deep water) beats a threshold, carry the soil with the water, drop it where
+  the water slows, slump banks that are too steep. Soil is conserved. Painted cliffs are rock;
+  walls, blocks and buildings shield the ground under them. R restores the land.
+- **`erosion:` in level yamls** — 0 = never, 1 = loose soil, default 0.15 (firm).
+- **Earth Dam level** — a soil dam that holds ~1 min, spills, breaches and floods the town.
+  Built goal-first: a test runs the shipped level with no window and checks it holds, is >60% cut
+  through a minute after spilling, by a channel 5-50 cells wide, and the lake falls >40%; a twin test
+  checks the same dam stands with erosion off. Two more check levels keep their shape.
+- **Lessons** — our water is thick (flow depends on surface slope, not depth), so a big stream just
+  drowns a dam: a breach needs a small stream, a small lake and a steep way out. Averaging the
+  power over neighbours stopped the flood combing the land into one-cell furrows.
+- **Rust/Bevy** — `bypass_change_detection` + `set_changed` to report only real changes;
+  `set_if_neq`; `std::thread::scope` to run levels side by side in a test.
+
 ## What Comes Next
+- **Undermining (next)** — buildings and walls collapse when the soil beside them washes away
+  (reuse `wear`); would suit Town in Peril.
+- **Erosion polish** — muddy water where `Soil::carried` is high; hard/soft patches within a level.
 - **Pump polish (next options)** — lift limit (less flow the higher it lifts); water in transit
   in the pipe (delay); click to toggle on/off / set rate; pumps in level yaml; outlet jet/splash;
   pipe that follows the ground or a polyline; pipes as breakable obstacles.
