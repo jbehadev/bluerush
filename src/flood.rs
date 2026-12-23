@@ -30,6 +30,7 @@ use bevy::ui::Pressed;
 use bevy::ui_widgets::Button;
 use std::collections::HashMap;
 
+use crate::ball::{is_ball, spawn_ball, Ball, BALL_SIZE, BALL_WEIGHT};
 use crate::erosion::{self, Bedding, Soil};
 use crate::level::{self, LoadedLevel, ObjectConfig, SourceConfig};
 use crate::terrain::{
@@ -295,6 +296,13 @@ pub(crate) struct Water {
 }
 
 impl Water {
+    /// Water `depth` deep everywhere, moving by `flow`.
+    #[cfg(test)]
+    pub(crate) fn uniform(depth: f32, flow: Vec2) -> Self {
+        let zero = vec![0.0; W * D];
+        Water { depth: vec![depth; W * D], ripple: zero.clone(), rvel: zero, flow: vec![flow; W * D] }
+    }
+
     /// The current at cell `i` in world units/sec (x, z) — what carries a
     /// floating object along.
     pub(crate) fn current(&self, i: usize) -> Vec2 {
@@ -337,11 +345,11 @@ impl MaterialExtension for WaterExt {
 /// A weighted object that rests on the terrain and floats / gets carried once
 /// the water is deep enough to lift its weight.
 #[derive(Component)]
-struct FloatObject {
-    pos: Vec2, // world (x, z)
-    vel: Vec2, // horizontal (x, z) velocity
-    weight: f32,
-    y: f32, // current height of the object's underside
+pub(crate) struct FloatObject {
+    pub(crate) pos: Vec2, // world (x, z)
+    pub(crate) vel: Vec2, // horizontal (x, z) velocity
+    pub(crate) weight: f32,
+    pub(crate) y: f32, // current height of the object's underside
 }
 
 /// A player-drawn wall: a straight, static barrier from `a` to `b` (world x, z).
@@ -607,11 +615,17 @@ fn weight_t(weight: f32) -> f32 {
 
 /// A block's XZ footprint (world units), scaled by weight.
 fn obj_footprint(weight: f32) -> f32 {
+    if is_ball(weight) {
+        return BALL_SIZE;
+    }
     OBJ_FOOTPRINT_MIN + weight_t(weight) * (OBJ_FOOTPRINT_MAX - OBJ_FOOTPRINT_MIN)
 }
 
 /// A block's height (world units), scaled by weight.
 fn obj_height(weight: f32) -> f32 {
+    if is_ball(weight) {
+        return BALL_SIZE;
+    }
     OBJ_HEIGHT_MIN + weight_t(weight) * (OBJ_HEIGHT_MAX - OBJ_HEIGHT_MIN)
 }
 
@@ -780,6 +794,9 @@ fn closest_on_segment(p: Vec2, a: Vec2, b: Vec2) -> (f32, Vec2) {
 
 /// A drag shorter than this (world units) counts as a click → drop one block.
 fn wall_min_len(weight: f32) -> f32 {
+    if is_ball(weight) {
+        return f32::INFINITY; // no walls of beach balls
+    }
     obj_footprint(weight)
 }
 
@@ -1225,8 +1242,8 @@ fn build_obstacles(
     for obj in &objs {
         let (gx, gz) = cell_of(obj.pos);
         let depth = water.depth[idx(gx, gz)];
-        if is_floating(depth, obj.weight) {
-            // Floating objects ride the water; only grounded ones dam it.
+        if is_ball(obj.weight) || is_floating(depth, obj.weight) {
+            // Balls and floating objects ride the water; only grounded ones dam it.
             continue;
         }
         // Dam height tied to weight (taller blocks dam higher). Only raise cells
@@ -1437,6 +1454,9 @@ fn handle_click(
             if let Some(start) = drag.start.take() {
                 let end = drag.last;
                 match *tool {
+                    SelectedTool::Object(w) if is_ball(w) => {
+                        spawn_ball(&mut commands, &terrain.height, &water, end);
+                    }
                     SelectedTool::Object(w) if start.distance(end) < wall_min_len(w) => {
                         spawn_object(&mut commands, assets.cube.clone(), &mut materials, &terrain.height, start, w);
                     }
@@ -1481,7 +1501,7 @@ fn handle_click(
                 let mut best: Option<(Entity, f32)> = None;
                 for (e, obj) in &objects {
                     let dist = obj.pos.distance(target);
-                    if dist < obj_footprint(obj.weight) * 0.7
+                    if dist < (obj_footprint(obj.weight) * 0.7).max(CELL * 1.5)
                         && best.map_or(true, |(_, bd)| dist < bd)
                     {
                         best = Some((e, dist));
@@ -1633,7 +1653,8 @@ fn setup_ui(mut commands: Commands, library: Res<LevelLibrary>) {
                 TextFont { font_size: FontSize::Px(11.0), ..default() },
                 TextColor(Color::srgb(0.65, 0.66, 0.72)),
             ));
-            for w in WEIGHTS {
+            for w in WEIGHTS.into_iter().chain([BALL_WEIGHT]) {
+                let label = if is_ball(w) { "Beach Ball".to_string() } else { format!("{w:.0} kg") };
                 panel
                     .spawn((
                         Button,
@@ -1649,7 +1670,7 @@ fn setup_ui(mut commands: Commands, library: Res<LevelLibrary>) {
                     ))
                     .with_children(|b| {
                         b.spawn((
-                            Text::new(format!("{w:.0} kg")),
+                            Text::new(label),
                             TextFont { font_size: FontSize::Px(11.0), ..default() },
                             TextColor(Color::WHITE),
                         ));
@@ -2084,7 +2105,7 @@ fn object_physics(
     terrain: Res<Terrain>,
     water: Res<Water>,
     paused: Res<Paused>,
-    mut q: Query<&mut FloatObject>,
+    mut q: Query<&mut FloatObject, Without<Ball>>,
 ) {
     if paused.0 {
         return;

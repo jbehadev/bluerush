@@ -5,6 +5,7 @@ A flood simulation game built with Rust and the [Bevy](https://bevyengine.org/) 
 ## Gameplay
 
 - **Place blocks** of varying weight — light ones get carried by the current, heavy ones dam and divert it
+- **Drop beach balls** that bounce, roll downhill and ride the current
 - **Draw walls** by click-and-drag to channel the flow — but pile the water too high, or let it pour over, and they break
 - **Pour water** anywhere, or trigger a FLOOD! surge
 - **Pour dirt** to heap up dams and levees — fast water washes them away again
