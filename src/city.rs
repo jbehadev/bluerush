@@ -52,9 +52,18 @@ pub struct CityConfig {
     /// Rows (z) whose street carries on over the river on a bridge.
     #[serde(default)]
     pub bridges: Vec<f32>,
+    /// How many cars drive around.
+    #[serde(default = "default_cars")]
+    pub cars: usize,
 }
 
-type Node = (usize, usize); // a crossing: column and row in the street grid
+const DEFAULT_CARS: usize = 36;
+
+fn default_cars() -> usize {
+    DEFAULT_CARS
+}
+
+pub(crate) type Node = (usize, usize); // a crossing: column and row in the street grid
 
 /// Turns places on the map into street coordinates and back (all in cells).
 /// In street coordinates the grid is straight and square, with u = 0 along the
@@ -128,6 +137,7 @@ pub(crate) struct CityPlan {
     pub(crate) streets: HashSet<(Node, Node)>,
     /// Crossings joined by a bridge, left end first.
     pub(crate) bridges: Vec<(Node, Node)>,
+    pub(crate) cars: usize, // to drive on them
 }
 
 /// What stands on a lot.
@@ -183,6 +193,7 @@ impl CityPlan {
             bed,
             streets: HashSet::new(),
             bridges: Vec::new(),
+            cars: c.cars,
             bend,
         };
         let bridge_rows: HashSet<usize> = c
@@ -207,6 +218,24 @@ impl CityPlan {
 
     pub(crate) fn crossing(&self, (i, j): Node) -> Vec2 {
         self.place(Vec2::new(i as f32, j as f32))
+    }
+
+    /// The middle line of every street and bridge (world x, z), from the first
+    /// crossing to the second, and whether it's a bridge.
+    pub(crate) fn street_lines(&self) -> Vec<(Node, Node, Vec<Vec2>, bool)> {
+        let mut lines = Vec::new();
+        for &(a, b) in &self.streets {
+            let (from, to) = (Vec2::new(a.0 as f32, a.1 as f32), Vec2::new(b.0 as f32, b.1 as f32));
+            let points = (0..=BLOCK)
+                .map(|k| self.place(from.lerp(to, k as f32 / BLOCK as f32)))
+                .map(|p| cell_to_world(p.x, p.y))
+                .collect();
+            lines.push((a, b, points, false));
+        }
+        for (&(a, b), (from, to)) in self.bridges.iter().zip(self.bridge_ends()) {
+            lines.push((a, b, vec![from, to], true));
+        }
+        lines
     }
 
     /// Where each bridge starts and ends (world x, z).
@@ -535,6 +564,7 @@ mod tests {
             z: [152.0 / dm, 276.0 / dm],
             downtown: [186.0 / wm, 208.0 / dm],
             bridges: vec![188.0 / dm, 236.0 / dm],
+            cars: DEFAULT_CARS,
         };
         let plan = CityPlan::new(&city, (source.x, source.z), &heights);
         let level = LoadedLevel {

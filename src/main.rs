@@ -6,6 +6,7 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use crate::config::AppConfig;
 
 mod ball;
+mod cars;
 mod city;
 mod config;
 mod erosion;
@@ -36,6 +37,7 @@ fn main() {
         .add_plugins(flood::FloodPlugin { level: config.level.clone() })
         .add_plugins(ball::BallPlugin)
         .add_plugins(scenery::SceneryPlugin)
+        .add_plugins(cars::CarsPlugin)
         .add_plugins(rain::RainPlugin)
         .add_plugins(fps::FpsPlugin)
         .run();

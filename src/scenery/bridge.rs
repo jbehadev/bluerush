@@ -153,10 +153,29 @@ fn deck_load(cells: &[usize], under: f32, ground: &[f32], depth: &[f32], current
 
 /// A standing section of deck.
 #[derive(Component)]
-pub(super) struct Deck {
+pub(crate) struct Deck {
     section: Section,
     piers: [Option<Entity>; 2], // what it rests on (`None`: the bank)
     health: f32,
+}
+
+impl Deck {
+    /// Height of its road at `p` (world x, z), if `p` is on it.
+    pub(crate) fn road_at(&self, p: Vec2) -> Option<f32> {
+        let (a, b) = (self.section.a, self.section.b);
+        let along = b.xz() - a.xz();
+        let t = (p - a.xz()).dot(along) / along.length_squared();
+        let aside = (p - a.xz()).perp_dot(along.normalize_or(Vec2::X)).abs();
+        // (A hair over each end, so there's no crack between sections.)
+        ((-0.01..=1.01).contains(&t) && aside <= WIDTH / 2.0).then(|| a.y + (b.y - a.y) * t)
+    }
+}
+
+/// Every section of a city's bridges, standing. For running cars without the game.
+#[cfg(test)]
+pub(crate) fn decks_of(ground: &[f32], city: &CityPlan) -> Vec<Deck> {
+    let bridges = city.bridge_ends().into_iter().map(|ends| Bridge::new(ground, ends));
+    bridges.flat_map(|b| b.sections).map(|section| Deck { section, piers: [None, None], health: 1.0 }).collect()
 }
 
 /// A section on its way down.

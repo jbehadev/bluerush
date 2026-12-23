@@ -41,6 +41,9 @@ use bevy::prelude::*;
 use bevy::ui::Pressed;
 use bevy::ui_widgets::Button;
 use bridge::Bridge;
+pub(crate) use bridge::Deck;
+#[cfg(test)]
+pub(crate) use bridge::decks_of;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2, TAU};
 
@@ -136,7 +139,7 @@ impl SceneryKind {
 pub struct ActiveScenery(pub Vec<SceneryKind>);
 
 impl ActiveScenery {
-    fn has(&self, kind: SceneryKind) -> bool {
+    pub(crate) fn has(&self, kind: SceneryKind) -> bool {
         self.0.contains(&kind)
     }
 
@@ -741,6 +744,10 @@ fn cells_under(center: Vec3, half: Vec2, rotation: Quat) -> Vec<usize> {
 // Bevy side
 // ---------------------------------------------------------------------------
 
+/// A label for `rebuild_scenery`, so other modules can run before or after it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RebuildScenery;
+
 pub struct SceneryPlugin;
 
 impl Plugin for SceneryPlugin {
@@ -753,7 +760,7 @@ impl Plugin for SceneryPlugin {
                     handle_scenery_buttons,
                     update_scenery_highlight,
                     // `Terrain` + `Source` are inserted by flood's setup; wait for them.
-                    rebuild_scenery.run_if(resource_exists::<Terrain>).run_if(resource_exists::<Source>),
+                    rebuild_scenery.in_set(RebuildScenery).run_if(resource_exists::<Terrain>).run_if(resource_exists::<Source>),
                     (settle_scenery, wear_scenery, bridge::wear_decks, bridge::drop_decks, collapse_scenery, drift_debris)
                         .chain()
                         .run_if(resource_exists::<Water>)
