@@ -86,6 +86,9 @@ shielded — but the water digs hard right beside them, and whatever loses the
 soil around its foot collapses. R puts the land back. Dirt the player pours is always loose,
 whatever the level's `erosion`.
 
+Water that is digging runs brown, and clears again downstream — so mud shows you
+where the ground is going.
+
 **Map-wide rain.** Set `map_rain` and the storm rains on the whole map, not
 just the cloud's patch: rain runs off the hills, gathers in the valleys and
 fills the hollows. The cloud becomes a see-through layer high over the map

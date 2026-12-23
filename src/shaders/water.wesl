@@ -16,6 +16,7 @@
 //   4. Foam     — where the water is both thin and fast (rapids along a bank,
 //                 around a block in the current) it churns into white foam that
 //                 drifts downstream.
+//   5. Mud     — water that is washing soil away runs brown and hides its bed.
 
 //
 // Written in WESL (Bevy 0.20+): `import` statements come first, module paths
@@ -43,6 +44,7 @@ struct WaterSettings {
     // y, z = current speed range from no foam to full foam
     // w = foam clump size (world units per noise cell)
     foam: vec4<f32>,
+    mud_color: vec4<f32>,     // colour + opacity of thick muddy water
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> water: WaterSettings;
@@ -179,7 +181,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
     }
     let absorb = 1.0 - exp(-thickness * water.params.x);
-    let body = mix(water.shallow_color, water.deep_color, absorb);
+    // Mud: worked out per cell on the CPU and sent as the vertex colour's red.
+    // It hides the bed within a much thinner layer than clear water does.
+    var mud = 0.0;
+    @if(VERTEX_COLORS) {
+        mud = clamp(in.color.r, 0.0, 1.0);
+    }
+    let clear = mix(water.shallow_color, water.deep_color, absorb);
+    let murk = 1.0 - exp(-thickness * water.params.x * 6.0);
+    let muddy = vec4(water.mud_color.rgb, mix(clear.a, water.mud_color.a, murk));
+    let body = mix(clear, muddy, mud);
 
     // Glancing views reflect more than they transmit (Fresnel), so make the
     // surface more opaque there — otherwise the blend would wash the
@@ -205,7 +216,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let clumps = foam_noise(in.world_position.xz, flow, globals.time, length(fwidth(in.world_position.xz)));
     let foam = fast * thin * off_shore * smoothstep(0.0, 0.6, clumps + 1.0 * thin - 0.6);
     if foam > 0.0 {
-        color = mix(color, vec3(0.86, 0.90, 0.91), foam);
+        color = mix(color, mix(vec3(0.86, 0.90, 0.91), water.mud_color.rgb, 0.4 * mud), foam);
         alpha = mix(alpha, 0.85 * steep_fade, foam);
     }
 
@@ -218,7 +229,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // contour lines); the 0.618 keeps it varying along x-, z- and 45° lips.
         let across = in.world_position.x + 0.618 * in.world_position.z;
         let streak = fall_streaks(across, in.world_position.y, globals.time, fwidth(across));
-        let foam = vec3(0.80, 0.86, 0.88) * (0.85 + 0.15 * streak);
+        let foam = mix(vec3(0.80, 0.86, 0.88), water.mud_color.rgb, 0.5 * mud) * (0.85 + 0.15 * streak);
         color = mix(color, foam, fall);
         // Ribbons with gaps between them; a thin film is just a few wisps.
         let ribbons = mix(0.3, 0.95, smoothstep(-0.6, 0.8, streak));

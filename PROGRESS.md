@@ -892,8 +892,16 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
   painted with `ATTRIBUTE_COLOR` by their angle round the ball.
 - Tests: 92 (+4: bounces and settles, floats and drifts, rolls and stops at a wall, stripes).
 
+### Session 40 (Muddy water)
+- **`Soil::silt`** — digging stirs up fine silt that drifts with the current and clears by half every
+  ~8 s. It's only for looks: the soil itself (`carried`) settles within a fraction of a second, so tinting by it
+  flickered out right where it was dug. Both move with one helper, `flow_along`.
+- **To the shader** — `Soil::mud` (0..1, weaker in deep water) goes in the red of the water mesh's
+  vertex colour; `water.wesl` blends to `mud_color`, hides the bed sooner and dirties the foam.
+- Tests: 93 (+1: silt drifts downstream, clears, and isn't counted as soil).
+
 ## What Comes Next
-- **Erosion polish** — muddy water where `Soil::carried` is high; hard/soft patches within a level.
+- **Erosion polish** — hard/soft patches within a level.
 - **Pump polish (next options)** — lift limit (less flow the higher it lifts); water in transit
   in the pipe (delay); click to toggle on/off / set rate; pumps in level yaml; outlet jet/splash;
   pipe that follows the ground or a polyline; pipes as breakable obstacles.
