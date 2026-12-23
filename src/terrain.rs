@@ -15,6 +15,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
+use crate::city::{BLOCK, ROAD_HALF};
 use crate::flood::{half, idx, linear_vec4, smoothstep, CELL, D, W};
 
 // Ground cover (see src/shaders/terrain.wesl).
@@ -34,13 +35,14 @@ pub(crate) struct Terrain {
     /// Lowest and highest `original` height: what the ground colours are scaled to.
     pub(crate) min: f32,
     pub(crate) max: f32,
+    pub(crate) paving: Paving,
 }
 
 impl Terrain {
     pub(crate) fn new(height: Vec<f32>) -> Self {
         let min = height.iter().copied().fold(f32::INFINITY, f32::min);
         let max = height.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        Terrain { original: height.clone(), height, min, max }
+        Terrain { original: height.clone(), height, min, max, paving: Paving::default() }
     }
 
     /// Put the land back the way the level loaded it.
@@ -82,6 +84,8 @@ pub(crate) struct TerrainSettings {
     dry_grass: Vec4,
     rock: Vec4,
     soil: Vec4,
+    /// x = street spacing, y = half a street's width (both world units)
+    streets: Vec4,
     /// x = sand line, y = rock slope, z = grain strength, w = unused
     params: Vec4,
 }
@@ -103,6 +107,7 @@ pub(crate) fn ground_material() -> TerrainMaterial {
                 grass: linear_vec4(Color::srgb(0.30, 0.46, 0.20)),
                 dry_grass: linear_vec4(Color::srgb(0.56, 0.55, 0.30)),
                 rock: linear_vec4(Color::srgb(0.47, 0.43, 0.39)),
+                streets: Vec4::new(BLOCK as f32 * CELL, ROAD_HALF, 0.0, 0.0),
                 soil: linear_vec4(Color::srgb(0.41, 0.30, 0.20)),
                 params: Vec4::new(GROUND_SAND_LINE, GROUND_ROCK_SLOPE, GROUND_GRAIN, 0.0),
             },
@@ -157,6 +162,18 @@ fn surface(t: &Terrain) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>) {
     (positions, normals, uvs)
 }
 
+/// A city's streets, for the ground shader to paint; empty without a city. Both
+/// lists have one entry per grid cell.
+#[derive(Default)]
+pub(crate) struct Paving {
+    /// Red: a street running down the map is here; green: one running across;
+    /// blue: a paved block; alpha: gravel in the riverbed.
+    pub(crate) paint: Vec<[f32; 4]>,
+    /// Where the cell lies in the street grid (world units). The streets are the
+    /// lines where x or y is a multiple of the spacing, however they curve.
+    pub(crate) grid: Vec<[f32; 2]>,
+}
+
 /// Build the ground mesh (full grid, slope-shaded normals).
 pub(crate) fn build_terrain_mesh(t: &Terrain) -> Mesh {
     let mut indices: Vec<u32> = Vec::with_capacity((W - 1) * (D - 1) * 6);
@@ -174,6 +191,10 @@ pub(crate) fn build_terrain_mesh(t: &Terrain) -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    if !t.paving.paint.is_empty() {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, t.paving.paint.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, t.paving.grid.clone());
+    }
     mesh.insert_indices(Indices::U32(indices));
     mesh
 }

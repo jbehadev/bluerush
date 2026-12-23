@@ -18,6 +18,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use crate::city::CityConfig;
 use crate::scenery::SceneryKind;
 
 type Gray16 = image::ImageBuffer<image::Luma<u16>, Vec<u16>>;
@@ -30,6 +31,13 @@ pub struct LevelConfig {
     pub heightmap: String,
     /// World height of a pure-white pixel (black is 0).
     pub height_scale: f32,
+    /// Water already there when the level starts: a grayscale PNG of its depth,
+    /// black = dry. Leave it out for dry land.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water: Option<String>,
+    /// Depth of a pure-white pixel of `water`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub water_scale: f32,
     pub source: SourceConfig,
     #[serde(default)]
     pub objects: Vec<ObjectConfig>,
@@ -40,6 +48,9 @@ pub struct LevelConfig {
     /// How easily water wears the ground away: 0 = never, 1 = loose soil.
     #[serde(default = "default_erosion")]
     pub erosion: f32,
+    /// A planned city: streets, bridges, towers and houses (see `city.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<CityConfig>,
 }
 
 /// Firm ground: a big flood scars it, but the level keeps its shape.
@@ -67,6 +78,23 @@ pub struct SourceConfig {
     /// cell. Leave it out (0) for rain only under the cloud.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub map_rain: f32,
+    /// Share of the full rate (0..1) the storm starts at.
+    #[serde(default = "default_start")]
+    pub start: f32,
+    /// Seconds the storm takes to build from a shower to the full rate.
+    #[serde(default = "default_ramp")]
+    pub ramp: f32,
+}
+
+pub const DEFAULT_START: f32 = 0.25;
+pub const DEFAULT_RAMP: f32 = 45.0;
+
+fn default_start() -> f32 {
+    DEFAULT_START
+}
+
+fn default_ramp() -> f32 {
+    DEFAULT_RAMP
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -85,10 +113,13 @@ pub struct ObjectConfig {
 pub struct LoadedLevel {
     pub name: String,
     pub heights: Vec<f32>,
+    /// Water depth per cell at the start (`None` = dry).
+    pub water: Option<Vec<f32>>,
     pub source: SourceConfig,
     pub objects: Vec<ObjectConfig>,
     pub scenery: Vec<SceneryKind>,
     pub erosion: f32,
+    pub city: Option<CityConfig>,
 }
 
 /// Load a level yaml + its heightmap PNG, resampling the image to `w × d`.
@@ -97,18 +128,24 @@ pub fn load(path: &str, w: usize, d: usize) -> Result<LoadedLevel, String> {
     let config: LevelConfig =
         serde_yaml::from_str(&yaml).map_err(|e| format!("parse {path}: {e}"))?;
     let dir = Path::new(path).parent().unwrap_or(Path::new("."));
-    let img_path = dir.join(&config.heightmap);
-    let img = image::open(&img_path)
-        .map_err(|e| format!("open heightmap {}: {e}", img_path.display()))?
-        .to_luma16(); // 8-bit PNGs are widened automatically, so both work
-    let heights = resample(&img, w, d, config.height_scale);
+    let read = |name: &str, scale: f32| {
+        let img_path = dir.join(name);
+        let img = image::open(&img_path)
+            .map_err(|e| format!("open {}: {e}", img_path.display()))?
+            .to_luma16(); // 8-bit PNGs are widened automatically, so both work
+        Ok::<_, String>(resample(&img, w, d, scale))
+    };
+    let heights = read(&config.heightmap, config.height_scale)?;
+    let water = config.water.as_deref().map(|name| read(name, config.water_scale)).transpose()?;
     Ok(LoadedLevel {
         name: config.name,
         heights,
+        water,
         source: config.source,
         objects: config.objects,
         scenery: config.scenery,
         erosion: config.erosion,
+        city: config.city,
     })
 }
 
@@ -145,29 +182,38 @@ pub fn write_template(path: &str, level: &LoadedLevel, w: usize, d: usize) -> Re
         .ok_or_else(|| format!("bad level path: {path}"))?;
     let png_name = format!("{stem}.png");
 
-    let max = level.heights.iter().fold(0.0f32, |a, &b| a.max(b)).max(1.0);
-    let mut img = Gray16::new(w as u32, d as u32);
-    for z in 0..d {
-        for x in 0..w {
-            let t = (level.heights[z * w + x] / max).clamp(0.0, 1.0);
-            img.put_pixel(x as u32, z as u32, image::Luma([(t * 65535.0).round() as u16]));
-        }
-    }
-
     if !dir.as_os_str().is_empty() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
-    let png_path = dir.join(&png_name);
-    img.save(&png_path).map_err(|e| format!("write {}: {e}", png_path.display()))?;
+    // Save values as a PNG, the largest as pure white, and return that largest.
+    let save = |name: &str, values: &[f32]| {
+        let max = values.iter().fold(0.0f32, |a, &b| a.max(b)).max(1.0);
+        let img = Gray16::from_fn(w as u32, d as u32, |x, z| {
+            let t = (values[z as usize * w + x as usize] / max).clamp(0.0, 1.0);
+            image::Luma([(t * 65535.0).round() as u16])
+        });
+        let png_path = dir.join(name);
+        img.save(&png_path).map_err(|e| format!("write {}: {e}", png_path.display()))?;
+        Ok::<_, String>(max)
+    };
+    let height_scale = save(&png_name, &level.heights)?;
+    let water_name = level.water.as_ref().map(|_| format!("{stem}-water.png"));
+    let water_scale = match (&water_name, &level.water) {
+        (Some(name), Some(depths)) => save(name, depths)?,
+        _ => 0.0,
+    };
 
     let config = LevelConfig {
         name: level.name.clone(),
         heightmap: png_name,
-        height_scale: max,
+        height_scale,
+        water: water_name,
+        water_scale,
         source: level.source,
         objects: level.objects.clone(),
         scenery: level.scenery.clone(),
         erosion: level.erosion,
+        city: level.city.clone(),
     };
     let yaml = serde_yaml::to_string(&config).map_err(|e| format!("serialise level: {e}"))?;
     std::fs::write(yaml_path, yaml).map_err(|e| format!("write {path}: {e}"))?;
@@ -208,6 +254,7 @@ mod tests {
         let yaml = "name: Old\nheightmap: old.png\nheight_scale: 10.0\nsource: {x: 0.5, z: 0.1, radius: 3, rate: 50.0}\n";
         let config: LevelConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(config.source.map_rain, 0.0);
+        assert_eq!(config.source.ramp, DEFAULT_RAMP);
         let yaml = yaml.replace("rate: 50.0}", "rate: 50.0, map_rain: 0.3}");
         let config: LevelConfig = serde_yaml::from_str(&yaml).unwrap();
         assert!((config.source.map_rain - 0.3).abs() < 1e-6);
@@ -235,10 +282,12 @@ mod tests {
         let level = LoadedLevel {
             name: "Round Trip".into(),
             heights: heights.clone(),
-            source: SourceConfig { x: 0.5, z: 0.1, radius: 3, rate: 50.0, map_rain: 0.0 },
+            source: SourceConfig { x: 0.5, z: 0.1, radius: 3, rate: 50.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
             objects: vec![ObjectConfig { x: 0.25, z: 0.75, weight: 800.0 }],
             scenery: vec![SceneryKind::City, SceneryKind::Ruins],
             erosion: 0.6,
+            water: Some((0..w * d).map(|i| (i / w) as f32 * 0.5).collect()),
+            city: None,
         };
         write_template(path.to_str().unwrap(), &level, w, d).unwrap();
         let loaded = load(path.to_str().unwrap(), w, d).unwrap();
@@ -247,6 +296,8 @@ mod tests {
         assert_eq!(loaded.objects.len(), 1);
         assert_eq!(loaded.scenery, vec![SceneryKind::City, SceneryKind::Ruins]);
         assert!((loaded.source.rate - 50.0).abs() < 0.01);
+        let water = loaded.water.expect("it starts with water");
+        assert!(water.iter().enumerate().all(|(i, d)| (d - (i / w) as f32 * 0.5).abs() < 0.01));
         for (a, b) in heights.iter().zip(&loaded.heights) {
             assert!((a - b).abs() < 0.01, "height mismatch: {a} vs {b}");
         }

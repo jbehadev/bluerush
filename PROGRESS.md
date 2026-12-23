@@ -900,7 +900,32 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
   vertex colour; `water.wesl` blends to `mud_color`, hides the bed sooner and dirties the foam.
 - Tests: 93 (+1: silt drifts downstream, clears, and isn't counted as soil).
 
+### Session 41 (River City, stage 1 of 4: the river and the city)
+- **Distance doesn't delay water here, volume does** — a thin film crosses the whole map in ~10 s,
+  but a rise has to fill two lakes on its way down, so the storm reaches the city after ~1 min.
+  Levels can now set the storm's `start` and `ramp`.
+- **A river that's already running** — a level can carry a `water` PNG of starting depths, made by
+  running the sim for 4 minutes in the generator. `Water::reset` goes back to it on R.
+- **`Option<T>` + `transpose()`** — "maybe a file name" → "maybe a water map, or an error", in one line.
+- **A city that curves** — planned as a straight grid in "street coordinates", then bent onto the map by
+  `Bend::to_map`. That has no formula of its own: it guesses, sees how far off `to_streets` lands,
+  and corrects, 40 times (fixed-point iteration). A wandering edge and missing streets do the rest.
+- **`city.rs`** — `CityPlan` searches outward from downtown (breadth-first, `VecDeque` + `HashSet`)
+  along a street grid. It only takes gentle ground, and only jumps the river on the `bridges` rows,
+  so every street is connected and the bridge sites for stage 2 come for free.
+- **Streets are painted, not built** — vertex colours say which streets exist; `terrain.wesl` works
+  out kerbs and lane lines per pixel from each point's street coordinates (UV_1), so they stay sharp and erode with the ground.
+- **Finding a riverbed** — "lower than average" also matched the foot of every hill. A riverbed has
+  higher ground on *both* sides, and joins up with the source.
+- **Windows for free** — one mesh per number of floors with windows in vertex colours, shared by
+  every building and tinted by its wall material.
+- The game takes one water step per frame, so a screenshot run with vsync off runs the storm fast.
+- Tests: 99 (+6: the river rising, bending streets, connected streets, gravel, streets clear of the river, lots).
+- **Where we left off:** stage 1 playtested and approved. Next is stage 2, the bridges.
+
 ## What Comes Next
+- **River City** — 2. bridges (piers block water; fail when the deck is hit or the piers wash
+  out); 3. cars that drive, stop at floods and float off; 4. "City saved!" / "City lost".
 - **Erosion polish** — hard/soft patches within a level.
 - **Pump polish (next options)** — lift limit (less flow the higher it lifts); water in transit
   in the pipe (delay); click to toggle on/off / set rate; pumps in level yaml; outlet jet/splash;

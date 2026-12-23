@@ -50,11 +50,15 @@ Things to keep in mind when sculpting:
 name: Valley
 heightmap: valley.png   # PNG path, relative to this yaml file
 height_scale: 160.0     # world height of a pure-white pixel (black = 0)
+water: valley-water.png # optional: water already there at the start (black = dry)
+water_scale: 12.0       # …and its depth at a pure-white pixel
 source:                 # where water enters the map
   x: 0.59               # 0.0 = left edge … 1.0 = right edge
   z: 0.03               # 0.0 = back edge … 1.0 = front edge (the drain)
   radius: 5             # source patch radius in cells at 150×150 (× MAP_SCALE in-game)
   rate: 110.0           # water depth added per second (0 = no stream from the cloud)
+  start: 0.25           # optional: the storm's strength when the level loads, 0..1 (default 0.25)
+  ramp: 45.0            # optional: seconds until it reaches full strength (default 45)
   map_rain: 0.6         # optional: depth/sec rained on EVERY cell of the map (default 0 = off)
 objects:                # starting blocks (optional)
   - { x: 0.71, z: 0.50, weight: 4000.0 }   # heavy — dams the stream
@@ -76,6 +80,25 @@ The same terrain always gives the same layout. The **SCENERY** buttons in the
 toolbar toggle each set live. For now scenery is decoration — water flows
 through it.
 
+**A planned city.** For more than a small town, add a `city:` section and the
+`city` set builds this instead:
+
+```yaml
+city:                     # positions are fractions of the map, like everything else
+  x: [0.20, 0.80]         # left and right edges of the ground it may cover
+  z: [0.54, 0.90]         # back and front edges
+  downtown: [0.58, 0.70]  # x, z of the towers; flats around them, houses further out
+  bridges: [0.62, 0.78]   # rows (z) where a street may cross the river
+```
+
+Streets follow the river's bends, and the town's edge is ragged: `x` and `z` are
+the most it may cover, not a box it fills. A street is only built where the
+ground is gentle enough and it can be reached from downtown, and a few are left
+out on purpose. Ground that lies between banks and joins up
+with the source is drawn as a gravel riverbed. The bridges themselves aren't
+built yet: for now the `bridges` rows only let the city carry on across the river.
+Streets are painted on the land, so they wash away with it.
+
 **Erosion.** Fast, shallow water digs up the ground, carries the soil along and
 drops it where it slows down; banks cut too steep slump. `erosion` sets how soft
 the ground is. The default (0.15) is firm: a big flood scars the land but the
@@ -88,6 +111,12 @@ whatever the level's `erosion`.
 
 Water that is digging runs brown, and clears again downstream — so mud shows you
 where the ground is going.
+
+**Starting water.** `water` is a second grayscale PNG, painted like the heightmap,
+that says how deep the water stands when the level starts (and after R). Leave
+it out for dry land. If you change the land under it the water simply finds its
+new level when you play. River City's was made by letting its river run for four
+minutes.
 
 **Map-wide rain.** Set `map_rain` and the storm rains on the whole map, not
 just the cloud's patch: rain runs off the hills, gathers in the valleys and
@@ -119,6 +148,7 @@ level's starting objects:
 | Badlands | `levels/badlands.yaml` | No channel at all — lumpy, domain-warped noise terrain full of hollows and saddles. The spring sits on the highest hill at the back; the water fills each hollow until it finds the lowest lip, then spills on. You can't tell where it'll go until it gets there. |
 | Monsoon | `levels/monsoon.yaml` | No spring — rain falls on the whole map (`map_rain`). Hillsides shed into two side valleys that join a winding main valley; three ponds down it fill, spill over their lips and feed the next, on to the drain. Three blocks sit in the main valley for the runoff to carry. |
 | Town in Peril | `levels/town-in-peril.yaml` | A puzzle. A town sits in a low pocket on a shelf, and the gully from the spring runs straight into it — left alone, the town floods in about a minute and a half. Partway down, a side gully splits off to the drain behind a low saddle: dam the main gully just below the fork (a heavy block or two) and the water turns aside. |
+| River City | `levels/river-city.yaml` | A city on both banks of a river. The river is already running when you start. A storm breaks far upstream, and after about a minute the river begins to climb its banks; at around a minute and a half it spills into the streets. Left alone, about half the city is deep under water after three minutes. |
 
 ## Making a new level
 
@@ -134,7 +164,7 @@ level's starting objects:
 
 The committed level files are baked from generator functions in
 `src/flood.rs` (`terrain_height` for the valley; the `generate_extra_levels` and
-`generate_cliff_levels`, `generate_rough_levels` and `generate_monsoon_level` tests for the rest). To re-bake after changing them:
+`generate_cliff_levels`, `generate_rough_levels` and `generate_monsoon_level` tests for the rest; River City's is in `src/city.rs`). To re-bake after changing them:
 
 ```sh
 cargo test generate_valley_level -- --ignored
@@ -142,6 +172,7 @@ cargo test generate_extra_levels -- --ignored
 cargo test generate_cliff_levels -- --ignored
 cargo test generate_rough_levels -- --ignored
 cargo test generate_monsoon_level -- --ignored
+cargo test generate_river_city_level -- --ignored
 ```
 
 Hand-edits to the PNGs survive until you re-run these — the generators are

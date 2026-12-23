@@ -1,0 +1,33 @@
+name: River City
+heightmap: river-city.png
+height_scale: 196.3625
+water: river-city-water.png
+water_scale: 24.6268
+source:
+  x: 0.56683844
+  z: 0.040133778
+  radius: 2
+  rate: 80.0
+  start: 0.06
+  ramp: 130.0
+objects:
+- x: 0.52370954
+  z: 0.4347826
+  weight: 150.0
+scenery:
+- trees
+- city
+erosion: 0.15
+city:
+  x:
+  - 0.14046822
+  - 0.8762542
+  z:
+  - 0.5083612
+  - 0.9230769
+  downtown:
+  - 0.6220736
+  - 0.6956522
+  bridges:
+  - 0.62876254
+  - 0.78929764

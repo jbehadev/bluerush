@@ -28,6 +28,8 @@ struct TerrainSettings {
     dry_grass: vec4<f32>,
     rock: vec4<f32>,
     soil: vec4<f32>,
+    // City streets: x = spacing, y = half a street's width.
+    streets: vec4<f32>,
     // x = sand line (0..1 of the level's height range): grass starts above it.
     // y = rock slope: surfaces with normal.y below this are bare rock.
     // z = grain strength (light/dark variation), w = unused.
@@ -65,6 +67,53 @@ fn grain(p: vec2<f32>, px: f32) -> f32 {
     return k0 * gnoise(p / 3.0) + k1 * 0.6 * gnoise(p / 0.9 + vec2(41.7, 13.1));
 }
 
+// --- Streets ---------------------------------------------------------------
+
+// Paint the city's streets over the ground `color`. `paint` comes from
+// `CityPlan::paving`: red/green say whether the street running along z/x is
+// here at all, blue is a paved block and alpha the riverbed's gravel.
+// `q` is the pixel's place in the street grid, which curves across the map. The edges and lines are worked out per
+// pixel from the grid, so they stay crisp however coarse the mesh is.
+fn paint_streets(color: vec3<f32>, paint: vec4<f32>, p: vec2<f32>, q: vec2<f32>, fine: f32, px: f32) -> vec3<f32> {
+    // How fast q changes per world unit, from how both change across the screen:
+    // dividing by it keeps every street the same width however the grid bends.
+    let px_x = dpdx(p);
+    let px_y = dpdy(p);
+    let q_x = dpdx(q);
+    let q_y = dpdy(q);
+    let det = px_x.x * px_y.y - px_x.y * px_y.x;
+    let by_x = q_x * px_y.y - q_y * px_x.y;
+    let by_z = q_y * px_x.x - q_x * px_y.x;
+    let size = sqrt(by_x * by_x + by_z * by_z) / max(abs(det), 1e-12);
+    let stretch = clamp(size, vec2(0.6), vec2(1.7));
+    let concrete = vec3(0.36, 0.35, 0.33) * (1.0 + 0.08 * fine);
+    let asphalt = vec3(0.055, 0.057, 0.062) * (1.0 + 0.15 * fine);
+    let gravel = mix(ground.sand.rgb, vec3(0.30, 0.29, 0.27), 0.6) * (1.0 + 0.25 * fine);
+    var c = mix(color, gravel, smoothstep(0.2, 0.8, paint.a + 0.2 * fine * step(0.01, paint.a)));
+    c = mix(c, concrete, smoothstep(0.4, 0.6, paint.b));
+    let pitch = ground.streets.x;
+    let half_road = ground.streets.y;
+    if pitch <= 0.0 {
+        return c;
+    }
+    // Position relative to the nearest street of each direction.
+    let near = q - round(q / pitch) * pitch;
+    let d = abs(near) / stretch; // d.x: distance to the street along z, d.y: to the one along x
+    let here = smoothstep(vec2(0.45), vec2(0.55), paint.rg);
+    let aa = max(px, 0.05);
+    let road = here * (1.0 - smoothstep(vec2(half_road - aa), vec2(half_road + aa), d));
+    let walk = here * (1.0 - smoothstep(vec2(half_road + 2.5 - aa), vec2(half_road + 2.5 + aa), d));
+    c = mix(c, concrete * 1.15, max(walk.x, walk.y));
+    c = mix(c, asphalt, max(road.x, road.y));
+    // Dashed centre lines, kept clear of the crossings; they fade out before
+    // they get thin enough to shimmer.
+    let dash = smoothstep(vec2(0.45), vec2(0.5), abs(fract(q.yx / 8.0) - 0.5) * 2.0);
+    let line = here * (1.0 - smoothstep(vec2(0.25), vec2(0.25 + aa), d)) * dash
+        * smoothstep(vec2(half_road + 2.0), vec2(half_road + 3.0), d.yx);
+    let seen = 1.0 - smoothstep(0.5, 2.0, px);
+    return mix(c, vec3(0.70, 0.55, 0.12), max(line.x, line.y) * seen * 0.9);
+}
+
 // --- Fragment --------------------------------------------------------------
 
 @fragment
@@ -96,6 +145,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var color = mix(ground.wet_sand.rgb, ground.sand.rgb, smoothstep(0.0, sand_line * 0.6, hw));
     let grass = mix(ground.grass.rgb, ground.dry_grass.rgb, smoothstep(-0.2, 0.6, blotch));
     color = mix(color, grass, smoothstep(sand_line - 0.03, sand_line + 0.05, hw));
+
+    // A city's streets, on top of the grass but torn up by erosion like it.
+    @if(VERTEX_COLORS && VERTEX_UVS_B) {
+        color = paint_streets(color, in.color, p.xz, in.uv_b, fine, px);
+    }
 
     // Eroded ground: UV.y runs 0 .. -1 as the water strips the grass off. The
     // blotches make the edge ragged.

@@ -33,6 +33,8 @@
 //!   * Fallen trees and chunks become `Debris` and float off on the current.
 //!   * R (drain) puts all the scenery back.
 
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::ui::Pressed;
 use bevy::ui_widgets::Button;
@@ -43,6 +45,7 @@ use crate::flood::{
     cell_of, cell_to_world, idx, predict_wet, smoothstep, Blocker, Paused, Source, Water, BTN_OFF, CELL, D, DT,
     POUR_ON, W, WET,
 };
+use crate::city::{City, CityPlan, LotKind, FLOOR};
 use crate::erosion::Bedding;
 use crate::terrain::{ground_at, height_fraction, terrain_normal, Terrain, GROUND_SAND_LINE};
 
@@ -69,6 +72,7 @@ const STREET_EVERY: i32 = 3; // every 3rd row/column of lots is a street (incl. 
 const TOWN_RADIUS: f32 = 18.0; // cells from the town square to the furthest lots
 const TOWN_FLATNESS: f32 = 0.9; // terrain normal.y a lot needs to be built on
 const TOWN_MAX_HEIGHT: f32 = 0.7; // towns stay below this height fraction (no hill-top cities)
+const LOT_SLOPE: f32 = 3.0; // most the ground may vary under a planned city's building
 const TOWN_MIN_LOTS: usize = 6; // fewer buildable lots than this → no town on this level
 
 // Ruins.
@@ -82,6 +86,8 @@ const RUIN_SITE_REACH: usize = 6; // cells from a site's centre its walls/column
 const LOAD_SPEED: f32 = 10.0; // current (world units/sec) at which drag pushes as hard as the water is deep
 const BREAK_SECS: f32 = 2.0; // a load of twice the strength breaks a piece in this long
 const TREE_STRENGTH: f32 = 6.0; // × the tree's scale
+const MAX_FLOORS: usize = 12;
+const FLOOR_STRENGTH: f32 = 0.12; // each storey makes a city building this much stronger
 const BUILDING_STRENGTH: f32 = 1.5; // × the side of its footprint (≈ 7–10 world units)
 const RUIN_WALL_STRENGTH: f32 = 20.0;
 const COLUMN_STRENGTH: f32 = 10.0;
@@ -173,6 +179,9 @@ struct Building {
     roof: f32,     // roof height
     wall: usize,   // wall colour index
     roof_tint: usize,
+    yaw: f32,      // turned to face its street
+    floors: usize, // rows of windows (0 = plain walls)
+    flat: bool,    // a flat roof with a parapet instead of a pitched one
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -234,7 +243,7 @@ impl Occupancy {
 /// Repeatable pseudo-random number in 0..1 for a grid point. Same inputs →
 /// same output, so scenery lands in the same places every run. `salt` picks an
 /// independent stream (jitter, size, kind, …) from the same point.
-fn hash01(x: u32, z: u32, salt: u32) -> f32 {
+pub(crate) fn hash01(x: u32, z: u32, salt: u32) -> f32 {
     let mut h = x.wrapping_mul(0x8da6_b343) ^ z.wrapping_mul(0xd816_3841) ^ salt.wrapping_mul(0xcb1a_b31f);
     h ^= h >> 13;
     h = h.wrapping_mul(0x5bd1_e995);
@@ -266,7 +275,7 @@ fn height_range(t: &[f32]) -> (f32, f32) {
 /// Lay out every active set on this terrain, in a fixed order (city, ruins,
 /// trees) so the bigger, rarer things get first pick of the land. Cells in
 /// `wet` (and a margin around them) start out taken.
-fn plan_scenery(t: &[f32], wet: &[bool], active: &ActiveScenery) -> SceneryPlan {
+fn plan_scenery(t: &[f32], wet: &[bool], active: &ActiveScenery, city: Option<&CityPlan>) -> SceneryPlan {
     let mut taken = Occupancy(vec![false; W * D]);
     for z in 0..D {
         for x in 0..W {
@@ -277,7 +286,10 @@ fn plan_scenery(t: &[f32], wet: &[bool], active: &ActiveScenery) -> SceneryPlan 
     }
     let mut plan = SceneryPlan::default();
     if active.has(SceneryKind::City) {
-        plan.buildings = plan_city(t, &mut taken);
+        plan.buildings = match city {
+            Some(city) => build_city(t, city, &mut taken),
+            None => plan_city(t, &mut taken),
+        };
     }
     if active.has(SceneryKind::Ruins) {
         plan.ruins = plan_ruins(t, &mut taken);
@@ -374,6 +386,43 @@ fn town_center(t: &[f32], taken: &Occupancy) -> Option<(usize, usize)> {
 /// A grid town around `town_center`: lots in rows and columns with every
 /// third row/column left as a street, a ragged edge, and taller buildings
 /// toward the middle.
+/// Turn a planned city's lots into buildings, and keep its streets clear.
+fn build_city(t: &[f32], city: &CityPlan, taken: &mut Occupancy) -> Vec<Building> {
+    let mut buildings = Vec::new();
+    let before = taken.0.clone(); // neighbours may stand close; only what was here before counts
+    for lot in city.lots() {
+        let corners = lot.corners().map(|c| ground_at(t, c.x, c.y));
+        let lo = corners.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = corners.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let (x, z) = lot.cell();
+        if hi - lo > LOT_SLOPE || before[idx(x, z)] {
+            continue; // on the river bank, or a steep corner
+        }
+        let (ux, uz) = (x as u32, z as u32);
+        let pick = |salt: u32, n: usize| ((hash01(ux, uz, salt) * n as f32) as usize).min(n - 1);
+        // Houses get the small-town colours, bigger buildings the city ones.
+        let house = lot.kind == LotKind::House;
+        buildings.push(Building {
+            pos: cell_to_world(lot.pos.x, lot.pos.y),
+            yaw: lot.yaw,
+            base: lo - 0.5,
+            size: Vec3::new(lot.size.x, lot.floors as f32 * FLOOR + (hi - lo) + 1.0, lot.size.y),
+            roof: if house { 0.35 * lot.size.min_element() + 1.0 } else { 1.5 },
+            wall: if house { pick(24, 4) } else { 4 + pick(24, 5) },
+            roof_tint: if house { pick(25, 3) } else { 2 },
+            floors: lot.floors,
+            flat: !house,
+        });
+        taken.take(x, z, (lot.size.max_element() / CELL / 2.0).ceil() as usize);
+    }
+    for (i, p) in city.paving().paint.iter().enumerate() {
+        if p[0].max(p[1]).max(p[2]).max(p[3]) > 0.0 {
+            taken.0[i] = true; // no trees in the road or the river
+        }
+    }
+    buildings
+}
+
 fn plan_city(t: &[f32], taken: &mut Occupancy) -> Vec<Building> {
     let Some((cx, cz)) = town_center(t, taken) else { return Vec::new() };
     let range = height_range(t);
@@ -417,6 +466,9 @@ fn plan_city(t: &[f32], taken: &mut Occupancy) -> Vec<Building> {
                 roof: 0.35 * w.min(d) + 1.0,
                 wall: ((hash01(ux, uz, 24) * 4.0) as usize).min(3),
                 roof_tint: ((hash01(ux, uz, 25) * 3.0) as usize).min(2),
+                floors: 0,
+                yaw: 0.0,
+                flat: false,
             });
             taken.take(x, z, half_lot);
         }
@@ -784,10 +836,55 @@ struct SceneryAssets {
     bark: Handle<StandardMaterial>,
     leaves: [Handle<StandardMaterial>; 3],
     needles: [Handle<StandardMaterial>; 3],
-    walls: [Handle<StandardMaterial>; 4],
+    walls: [Handle<StandardMaterial>; 9], // 4 small-town colours, then 5 city ones
+    facades: Vec<Handle<Mesh>>, // unit boxes with 1, 2, 3… rows of windows
     roofs: [Handle<StandardMaterial>; 3],
     stone: Handle<StandardMaterial>,
     moss: Handle<StandardMaterial>,
+}
+
+/// A unit box with `floors` rows of windows on each side. The windows are
+/// painted with vertex colours, which multiply the wall's own colour.
+fn facade(floors: usize) -> Mesh {
+    const BAYS: usize = 4;
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    let (mut pos, mut nor, mut col, mut ind) = (Vec::new(), Vec::new(), Vec::new(), Vec::<u32>::new());
+    let mut quad = |mid: Vec3, u: Vec3, v: Vec3, c: [f32; 4]| {
+        let n = u.cross(v).normalize();
+        let first = pos.len() as u32;
+        for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            pos.push((mid + u * a + v * b).to_array());
+            nor.push(n.to_array());
+            col.push(c);
+        }
+        ind.extend([0, 1, 2, 0, 2, 3].map(|k| first + k));
+    };
+    let white = [1.0, 1.0, 1.0, 1.0];
+    quad(Vec3::Y * 0.5, Vec3::X * 0.5, Vec3::NEG_Z * 0.5, white);
+    for side in 0..4 {
+        let turn = Quat::from_rotation_y(side as f32 * FRAC_PI_2);
+        let (out, across) = (turn * Vec3::Z, turn * Vec3::X);
+        quad(out * 0.5, across * 0.5, Vec3::Y * 0.5, white);
+        for f in 0..floors {
+            for b in 0..BAYS {
+                let x = (b as f32 + 0.5) / BAYS as f32 - 0.5;
+                let y = (f as f32 + 0.55) / floors as f32 - 0.5;
+                // A hair in front of the wall. Some windows catch more sky than others.
+                let shade = 0.10 + 0.14 * hash01((side * BAYS + b) as u32, f as u32, 50);
+                quad(
+                    out * 0.504 + across * x + Vec3::Y * y,
+                    across * (0.31 / BAYS as f32),
+                    Vec3::Y * (0.28 / floors as f32),
+                    [shade * 0.8, shade, shade * 1.3, 1.0],
+                );
+            }
+        }
+    }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nor);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
+    mesh.insert_indices(Indices::U32(ind));
+    mesh
 }
 
 /// Flat-shaded (one normal per triangle) for a crisp low-poly look.
@@ -810,11 +907,15 @@ fn setup_scenery_assets(
         leaves: [matte(0.24, 0.42, 0.15), matte(0.31, 0.47, 0.17), matte(0.38, 0.45, 0.16)],
         needles: [matte(0.12, 0.29, 0.15), matte(0.15, 0.33, 0.17), matte(0.10, 0.25, 0.13)],
         // Mediterranean town: whitewash, cream, ochre, terracotta walls…
-        walls: [matte(0.93, 0.91, 0.86), matte(0.88, 0.83, 0.71), matte(0.84, 0.69, 0.47), matte(0.76, 0.50, 0.37)],
+        walls: [matte(0.93, 0.91, 0.86), matte(0.88, 0.83, 0.71), matte(0.84, 0.69, 0.47), matte(0.76, 0.50, 0.37),
+            // …and for a city: concrete, brick, steel blue, sandstone, pale render.
+            matte(0.62, 0.62, 0.60), matte(0.55, 0.30, 0.23), matte(0.45, 0.53, 0.60), matte(0.74, 0.66, 0.52),
+            matte(0.82, 0.81, 0.78)],
         // …under clay-tile, brown and slate roofs.
         roofs: [matte(0.62, 0.26, 0.18), matte(0.46, 0.31, 0.22), matte(0.34, 0.35, 0.39)],
         stone: matte(0.63, 0.61, 0.56),
         moss: matte(0.47, 0.51, 0.38),
+        facades: (1..=MAX_FLOORS).map(|n| meshes.add(facade(n))).collect(),
         cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         column: meshes.add(faceted(Cylinder::new(0.5, 1.0).mesh().resolution(8).build())),
         // A 4-sided cone is a pyramid with its corners on the axes; turn it 45°
@@ -841,6 +942,8 @@ fn rebuild_scenery(
     mut commands: Commands,
     terrain: Res<Terrain>,
     source: Res<Source>,
+    water: Res<Water>,
+    city: Res<City>,
     active: Res<ActiveScenery>,
     assets: Res<SceneryAssets>,
     existing: Query<Entity, With<Scenery>>,
@@ -859,6 +962,8 @@ fn rebuild_scenery(
     }
     if level_changed || wet.is_empty() {
         *wet = predict_wet(&terrain.height, &source, DRY_SECS);
+        // …and wherever the level's own river or lakes stand.
+        wet.iter_mut().zip(&water.start).for_each(|(wet, &d)| *wet |= d > WET);
     }
     // Despawning a root takes its children (trunk, roof, …) with it. `try_`:
     // debris that drifted off the map this frame may already be on its way out.
@@ -869,7 +974,7 @@ fn rebuild_scenery(
     // the land as it is now. (Using `original` on R means it doesn't matter
     // whether the land itself has been put back yet this frame.)
     let ground = if level_changed || reset { &terrain.original } else { &terrain.height };
-    let plan = plan_scenery(ground, &wet, &active);
+    let plan = plan_scenery(ground, &wet, &active, city.0.as_ref());
     for b in &plan.buildings {
         spawn_building(&mut commands, &assets, ground, b);
     }
@@ -923,28 +1028,34 @@ fn spawn_tree(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f32], 
 /// It dams the water up to its eaves until it falls in.
 fn spawn_building(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f32], b: &Building) {
     let s = b.size;
-    let root = Transform::from_xyz(b.pos.x, b.base, b.pos.y);
+    let root = Transform::from_xyz(b.pos.x, b.base, b.pos.y).with_rotation(Quat::from_rotation_y(b.yaw));
     let half = Vec2::new(s.x, s.z) / 2.0;
+    let walls = match b.floors {
+        0 => assets.cube.clone(),
+        n => assets.facades[n.min(MAX_FLOORS) - 1].clone(),
+    };
+    // A flat roof is a slab with a lip; a pitched one has a bit more overhang.
+    let (top, eaves) = if b.flat { (assets.cube.clone(), 1.04) } else { (assets.pyramid.clone(), 1.1) };
     commands.spawn((
         Scenery,
         Breakable::new(
-            BUILDING_STRENGTH * (s.x * s.z).sqrt(),
+            BUILDING_STRENGTH * (s.x * s.z).sqrt() * (1.0 + FLOOR_STRENGTH * b.floors as f32),
             cells_near(b.pos, half.length() + CELL),
             terrain,
             root,
             root.translation,
             Fate::Crumble { size: s, wall: b.wall, roof: b.roof_tint },
         ),
-        Footing::new(cells_under(root.translation, half, Quat::IDENTITY), terrain),
-        Blocker { cells: cells_under(root.translation, half, Quat::IDENTITY), top: b.base + s.y },
+        Footing::new(cells_under(root.translation, half, root.rotation), terrain),
+        Blocker { cells: cells_under(root.translation, half, root.rotation), top: b.base + s.y },
         root,
         Visibility::default(),
         children![
-            (Mesh3d(assets.cube.clone()), MeshMaterial3d(assets.walls[b.wall].clone()),
+            (Mesh3d(walls), MeshMaterial3d(assets.walls[b.wall].clone()),
                 Transform::from_xyz(0.0, s.y / 2.0, 0.0).with_scale(s)),
-            (Mesh3d(assets.pyramid.clone()), MeshMaterial3d(assets.roofs[b.roof_tint].clone()),
+            (Mesh3d(top), MeshMaterial3d(assets.roofs[b.roof_tint].clone()),
                 Transform::from_xyz(0.0, s.y + b.roof / 2.0, 0.0)
-                    .with_scale(Vec3::new(s.x * 1.1, b.roof, s.z * 1.1))),
+                    .with_scale(Vec3::new(s.x * eaves, b.roof, s.z * eaves))),
         ],
     ));
 }
@@ -1256,7 +1367,7 @@ mod tests {
     #[test]
     fn layout_is_the_same_every_run() {
         let t = valley();
-        let (a, b) = (plan_scenery(&t, &dry(), &all()), plan_scenery(&t, &dry(), &all()));
+        let (a, b) = (plan_scenery(&t, &dry(), &all(), None), plan_scenery(&t, &dry(), &all(), None));
         assert_eq!(a.buildings, b.buildings);
         assert_eq!(a.ruins, b.ruins);
         assert_eq!(a.trees, b.trees);
@@ -1265,21 +1376,21 @@ mod tests {
     #[test]
     fn only_active_sets_are_planned() {
         let t = valley();
-        let plan = plan_scenery(&t, &dry(), &ActiveScenery(vec![SceneryKind::Ruins]));
+        let plan = plan_scenery(&t, &dry(), &ActiveScenery(vec![SceneryKind::Ruins]), None);
         assert!(plan.buildings.is_empty() && plan.trees.is_empty());
         assert!(!plan.ruins.is_empty());
     }
 
     #[test]
     fn flat_land_is_all_sand_so_nothing_is_placed() {
-        let plan = plan_scenery(&vec![5.0; W * D], &dry(), &all());
+        let plan = plan_scenery(&vec![5.0; W * D], &dry(), &all(), None);
         assert!(plan.buildings.is_empty() && plan.ruins.is_empty() && plan.trees.is_empty());
     }
 
     #[test]
     fn city_builds_a_town_on_flat_dry_land() {
         let t = valley();
-        let plan = plan_scenery(&t, &dry(), &all());
+        let plan = plan_scenery(&t, &dry(), &all(), None);
         assert!(plan.buildings.len() >= TOWN_MIN_LOTS, "got {} buildings", plan.buildings.len());
         let range = height_range(&t);
         for b in &plan.buildings {
@@ -1294,7 +1405,7 @@ mod tests {
     #[test]
     fn town_in_peril_builds_its_town_in_the_pocket() {
         let level = crate::level::load("levels/town-in-peril.yaml", W, D).unwrap();
-        let plan = plan_scenery(&level.heights, &dry(), &ActiveScenery(vec![SceneryKind::City]));
+        let plan = plan_scenery(&level.heights, &dry(), &ActiveScenery(vec![SceneryKind::City]), None);
         assert!(plan.buildings.len() >= TOWN_MIN_LOTS, "got {} buildings", plan.buildings.len());
         let square = crate::flood::cell_to_world((W - 1) as f32 * 0.5, 0.70 * (D - 1) as f32);
         for b in &plan.buildings {
@@ -1304,7 +1415,7 @@ mod tests {
 
     #[test]
     fn buildings_do_not_overlap() {
-        let plan = plan_scenery(&valley(), &dry(), &all());
+        let plan = plan_scenery(&valley(), &dry(), &all(), None);
         for (i, a) in plan.buildings.iter().enumerate() {
             for b in &plan.buildings[i + 1..] {
                 let gap = (a.pos - b.pos).abs();
@@ -1317,8 +1428,8 @@ mod tests {
     #[test]
     fn trees_keep_out_of_town_and_ruins() {
         let t = valley();
-        let everything = plan_scenery(&t, &dry(), &all());
-        let trees_only = plan_scenery(&t, &dry(), &ActiveScenery(vec![SceneryKind::Trees]));
+        let everything = plan_scenery(&t, &dry(), &all(), None);
+        let trees_only = plan_scenery(&t, &dry(), &ActiveScenery(vec![SceneryKind::Trees]), None);
         assert!(everything.trees.len() < trees_only.trees.len(), "town/ruins should displace some trees");
         let near = |p: Vec2, q: Vec2| (p - q).length() < CELL * 1.5;
         for tree in &everything.trees {
@@ -1331,7 +1442,7 @@ mod tests {
         let t = valley();
         // Flood the whole left half of the map.
         let wet: Vec<bool> = (0..W * D).map(|i| i % W < W / 2).collect();
-        let plan = plan_scenery(&t, &wet, &all());
+        let plan = plan_scenery(&t, &wet, &all(), None);
         let dry_side = |p: Vec2| crate::flood::cell_of(p).0 >= W / 2 + DRY_MARGIN;
         assert!(!plan.trees.is_empty() && !plan.buildings.is_empty(), "the dry half still gets scenery");
         assert!(plan.trees.iter().all(|s| dry_side(s.pos)));
@@ -1425,7 +1536,7 @@ mod tests {
     #[test]
     fn spawned_buildings_and_walls_get_blockers() {
         // Every building in a real plan covers at least one cell (so it dams).
-        let plan = plan_scenery(&valley(), &dry(), &all());
+        let plan = plan_scenery(&valley(), &dry(), &all(), None);
         for b in &plan.buildings {
             let at = Vec3::new(b.pos.x, b.base, b.pos.y);
             assert!(!cells_under(at, Vec2::new(b.size.x, b.size.z) / 2.0, Quat::IDENTITY).is_empty());
