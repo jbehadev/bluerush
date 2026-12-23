@@ -12,6 +12,7 @@ mod level;
 mod rain;
 mod scenery;
 mod surround;
+mod terrain;
 
 fn main() {
     let config = AppConfig::load();

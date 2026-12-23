@@ -17,7 +17,8 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use std::f32::consts::TAU;
 
-use crate::flood::{idx, rain_patch, smoothstep, Paused, Rainfall, Source, Terrain, Water, CELL, D, W};
+use crate::flood::{idx, rain_patch, smoothstep, Paused, Rainfall, Source, Water, CELL, D, W};
+use crate::terrain::Terrain;
 
 const CLOUD_HEIGHT: f32 = 80.0; // how far above the source's ground the cloud floats
 const CLOUD_CLEARANCE: f32 = 45.0; // …but always at least this far above the water under it
@@ -173,17 +174,18 @@ fn place_cloud(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut cloud: Query<(&mut Cloud, &mut Transform)>,
 ) {
-    if !source.is_changed() && !terrain.is_changed() {
+    // `Source` is only written when a level loads (`Terrain` can change any time).
+    if !source.is_changed() {
         return;
     }
     let area = RainArea::of(&source);
     for (mut cloud, mut t) in &mut cloud {
         let (home, scale, alpha_mode) = match area {
             RainArea::Patch => {
-                (cloud_center(&source, &terrain.0), Vec3::splat(rain_radius(&source) * CLOUD_SPREAD), AlphaMode::Opaque)
+                (cloud_center(&source, &terrain.height), Vec3::splat(rain_radius(&source) * CLOUD_SPREAD), AlphaMode::Opaque)
             }
             RainArea::Map => {
-                let top = terrain.0.iter().fold(0.0f32, |a, &b| a.max(b));
+                let top = terrain.height.iter().fold(0.0f32, |a, &b| a.max(b));
                 let size = half_map() * MAP_CLOUD_COVER;
                 (Vec3::new(0.0, top + MAP_CLOUD_LIFT, 0.0), Vec3::new(size, size * MAP_CLOUD_FLAT, size), AlphaMode::Blend)
             }
@@ -221,7 +223,7 @@ fn animate_cloud(
     for (mut cloud, mut transform) in &mut cloud {
         let (wanted_y, target) = match cloud.area {
             RainArea::Patch => (
-                cloud.home.y.max(terrain.0[i] + water.depth[i] + CLOUD_CLEARANCE),
+                cloud.home.y.max(terrain.height[i] + water.depth[i] + CLOUD_CLEARANCE),
                 FAIR_WEATHER.mix(&STORM_GREY, darkness),
             ),
             // Already above the highest ground; thickens as the storm builds,
@@ -305,7 +307,7 @@ fn animate_rain(
         // Fall to the surface under the drop — the water if there is any, else the ground.
         let (gx, gz) = crate::flood::cell_of(xz);
         let i = idx(gx.min(W - 1), gz.min(D - 1));
-        let surface = terrain.0[i] + water.depth[i];
+        let surface = terrain.height[i] + water.depth[i];
         transform.translation = Vec3::new(xz.x, start + (surface - start) * down, xz.y);
     }
 }

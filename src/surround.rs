@@ -19,7 +19,8 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
-use crate::flood::{height_fraction, idx, smoothstep, terrain_normal, CELL, D, W};
+use crate::flood::{idx, smoothstep, CELL, D, W};
+use crate::terrain::{terrain_normal, Terrain};
 
 /// How far (world units) the surround reaches past the map edge.
 const OUTER: f32 = 9000.0;
@@ -110,18 +111,16 @@ pub(crate) fn surround_height(p: Vec2, r: f32, edge: f32, edge_smooth: f32, coun
 
 /// Build the surround mesh for terrain `t`: rings of vertices growing outward
 /// from the map's edge, each ring the edge square scaled up about the centre.
-pub(crate) fn build_surround_mesh(t: &[f32]) -> Mesh {
+pub(crate) fn build_surround_mesh(t: &Terrain) -> Mesh {
     let half = (W - 1) as f32 * CELL * 0.5;
     let ring = perimeter();
     let n = ring.len();
-    let edge: Vec<f32> = ring.iter().map(|&(x, z)| t[idx(x, z)]).collect();
+    let edge: Vec<f32> = ring.iter().map(|&(x, z)| t.height[idx(x, z)]).collect();
     // Edge heights averaged over ±12 edge cells (wrapping round the corners).
     let edge_smooth: Vec<f32> = (0..n)
         .map(|i| (-12i32..=12).map(|o| edge[(i as i32 + o).rem_euclid(n as i32) as usize]).sum::<f32>() / 25.0)
         .collect();
     let country = edge.iter().sum::<f32>() / n as f32;
-    let min_h = t.iter().copied().fold(f32::INFINITY, f32::min);
-    let max_h = t.iter().copied().fold(f32::NEG_INFINITY, f32::max);
 
     let mut positions = Vec::with_capacity(n * (RINGS + 1));
     let mut uvs = Vec::with_capacity(n * (RINGS + 1));
@@ -137,7 +136,7 @@ pub(crate) fn build_surround_mesh(t: &[f32]) -> Mesh {
             // high) at the edge, turning to grass farther out so low land past
             // the drain isn't a desert. UV.y: how far out (0..1), which
             // terrain.wesl uses to enlarge its patches far away.
-            let frac = height_fraction(h, min_h, max_h);
+            let frac = t.fraction(h);
             let grassy = frac.max(GRASS_FRACTION);
             let away = smoothstep(0.0, GRASS_BLEND, r);
             uvs.push([frac + (grassy - frac) * away, (r / FAR_PATCHES).min(1.0)]);
@@ -173,7 +172,7 @@ pub(crate) fn build_surround_mesh(t: &[f32]) -> Mesh {
     }
     // The edge ring takes the map's own normals, so the lighting matches across the seam.
     for (i, &(x, z)) in ring.iter().enumerate() {
-        normals[i] = terrain_normal(t, x, z);
+        normals[i] = terrain_normal(&t.height, x, z);
     }
     let normals: Vec<[f32; 3]> = normals.iter().map(|v| v.normalize_or(Vec3::Y).to_array()).collect();
 
@@ -219,13 +218,13 @@ mod tests {
 
     #[test]
     fn surround_mesh_shares_the_map_edge_heights() {
-        let t: Vec<f32> = (0..W * D).map(|i| (i % 7) as f32).collect();
+        let t = Terrain::new((0..W * D).map(|i| (i % 7) as f32).collect());
         let mesh = build_surround_mesh(&t);
         let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
             panic!("no positions");
         };
         for (i, &(x, z)) in perimeter().iter().enumerate() {
-            assert_eq!(pos[i][1], t[idx(x, z)]);
+            assert_eq!(pos[i][1], t.height[idx(x, z)]);
         }
     }
 }
