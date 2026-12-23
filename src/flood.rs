@@ -30,7 +30,7 @@ use bevy::ui::Pressed;
 use bevy::ui_widgets::Button;
 use std::collections::HashMap;
 
-use crate::erosion::{self, Soil};
+use crate::erosion::{self, Bedding, Soil};
 use crate::level::{self, LoadedLevel, ObjectConfig, SourceConfig};
 use crate::terrain::{
     build_terrain_mesh, ground_material, update_terrain_mesh, SurroundMesh, Terrain, TerrainMaterial, TerrainMesh,
@@ -364,6 +364,7 @@ struct WallPiece {
     weight: f32,
     health: f32,       // 1 = sound, 0 = breached
     cells: Vec<usize>, // where it feels the water: its footprint and a ring around it
+    bedding: Bedding,  // the soil there that holds it up
 }
 
 impl WallPiece {
@@ -810,7 +811,9 @@ fn spawn_wall(
                 let s1 = s0 + dir * seg;
                 let mid = (s0 + s1) * 0.5;
                 let reach = seg.max(thick) * 0.5 + CELL * 1.5;
-                let piece = WallPiece { a: s0, b: s1, weight, health: 1.0, cells: cells_near(mid, reach) };
+                let cells = cells_near(mid, reach);
+                let bedding = Bedding::new(&cells, terrain);
+                let piece = WallPiece { a: s0, b: s1, weight, health: 1.0, cells, bedding };
                 // A hair longer than the piece so neighbours overlap (no seams).
                 let tf = Transform {
                     translation: Vec3::new(mid.x, 0.0, mid.y),
@@ -1279,7 +1282,7 @@ fn wall_overtopped(cells: &[usize], obstacle: &[f32], depth: &[f32], speed: impl
 
 /// Let the water push on every wall piece. A piece holds until the water piled
 /// up on one side stands WALL_STRENGTH of its height above the other side; past
-/// that it wears down (and dams lower); at zero health it breaches: the
+/// that — or once the soil around it washes out — it wears down (and dams lower); at zero health it breaches: the
 /// piece is gone and a lighter block of it is left for the current to sweep off.
 fn wear_walls(
     mut commands: Commands,
@@ -1308,10 +1311,13 @@ fn wear_walls(
         }
         // An eroded piece is weaker too, so once it starts going it keeps going.
         let strength = WALL_STRENGTH * piece.dam();
-        if load <= strength {
+        // Or the soil it stands on has washed out.
+        let (hollow, _) = piece.bedding.undermined(&terrain.height);
+        let overload = hollow.max(load / strength);
+        if overload <= 1.0 {
             continue; // holding
         }
-        piece.health = wear(piece.health, load, strength, DT);
+        piece.health = wear(piece.health, overload, 1.0, DT);
         if piece.health > 0.0 {
             continue; // `settle_built` draws it lower
         }
@@ -2751,7 +2757,7 @@ mod tests {
     }
 
     fn wall_piece(weight: f32, health: f32) -> WallPiece {
-        WallPiece { a: Vec2::ZERO, b: Vec2::X, weight, health, cells: vec![] }
+        WallPiece { a: Vec2::ZERO, b: Vec2::X, weight, health, cells: vec![], bedding: Bedding::new(&[], &[]) }
     }
 
     #[test]
