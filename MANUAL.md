@@ -40,6 +40,7 @@ BlueRush is a flood simulation game where water rushes in and carries objects in
 
 **Objects**
 - **Weight buttons** — select block weight (200 / 500 / 1000 / 2000 / 5000 kg)
+- **Beach Ball** — click to drop a beach ball: it bounces, rolls downhill and floats away
 - **Eraser** — remove placed cells
 - **Spring** — place a water spring source
 - **Drain** — place a water drain sink

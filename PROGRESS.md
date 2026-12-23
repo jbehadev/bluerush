@@ -884,6 +884,14 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
 - Tests: 88 (+2: a hole on one side undermines toward it; the breach undermines a wall beside it,
   but not before the spill or with erosion off).
 
+### Session 39 (Beach ball)
+- **`src/ball.rs`** — a **Beach Ball** button. The ball is a `FloatObject` (weight `BALL_WEIGHT`) with a
+  `Ball` component: it falls, bounces, rolls down dry slopes, rides the current, bounces off walls,
+  blocks and buildings, and never dams the water. `object_physics` skips it (`Without<Ball>`).
+- **Stripes without a texture** — `duplicate_vertices` gives each triangle its own corners, which are
+  painted with `ATTRIBUTE_COLOR` by their angle round the ball.
+- Tests: 92 (+4: bounces and settles, floats and drifts, rolls and stops at a wall, stripes).
+
 ## What Comes Next
 - **Erosion polish** — muddy water where `Soil::carried` is high; hard/soft patches within a level.
 - **Pump polish (next options)** — lift limit (less flow the higher it lifts); water in transit
