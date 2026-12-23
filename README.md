@@ -46,6 +46,7 @@ src/
   main.rs   — App setup, window, plugin registration
   config.rs — AppConfig loaded from config.yaml (window size, level path)
   flood.rs  — FloodPlugin: terrain, water sim, objects, walls, UI, camera, input
+  cars.rs   — Cars that drive the city until the flood takes them
   city.rs   — Plans a city: curving streets, bridge sites, building lots
   scenery.rs, scenery/bridge.rs — Trees, buildings and ruins; bridges
   level.rs  — Level yaml + PNG heightmap loading

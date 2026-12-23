@@ -936,8 +936,23 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
 - Tests: 103 (+4: calm and flood, piers in the river, deck load, a deck falls with its pier).
 - **Where we left off:** bridges approved. Next is stage 3, the cars.
 
+### Session 43 (River City, stage 3 of 4: cars)
+- **States as components** — a car has `Driving` or `Adrift`, and each has its own system. Changing state is
+  swapping one component for the other, so neither system needs to check "which kind is this?".
+- **Enums with data** — `Leg::Street { from, to, s }` or `Leg::Turn { curve, .. }`: a car can't be half in
+  each, and `match` makes sure both are handled. Turns are quadratic Bézier curves.
+- **`Traffic`** — worked out from all cars once a frame: who is where on each street, and which crossings are
+  busy. That gives following distance and one car at a time through a crossing.
+- **`SystemSet`** — `RebuildScenery` is a label other modules can order against (`.after(RebuildScenery)`)
+  without the system itself being public.
+- **A test that skipped a case hid a bug there** — cars turning onto a bridge counted as "no bridge under
+  me" and fell off dry roads. The test left bridges out; the count of drifting cars in the game showed it.
+  The game and the tests now share one rule, `Conditions::swept`.
+- Tests: 108 (+5: traffic, turning back, broken bridges, drifting, the flood).
+- **Where we left off:** cars approved. Next is stage 4, winning and losing.
+
 ## What Comes Next
-- **River City** — ~~1. city~~, ~~2. bridges~~; 3. cars that drive, stop at floods and float off; 4. "City saved!" / "City lost".
+- **River City** — ~~1. city~~, ~~2. bridges~~, ~~3. cars~~; 4. "City saved!" / "City lost".
 - **Erosion polish** — hard/soft patches within a level.
 - **Pump polish (next options)** — lift limit (less flow the higher it lifts); water in transit
   in the pipe (delay); click to toggle on/off / set rate; pumps in level yaml; outlet jet/splash;

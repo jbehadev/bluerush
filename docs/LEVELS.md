@@ -89,6 +89,7 @@ city:                     # positions are fractions of the map, like everything 
   z: [0.54, 0.90]         # back and front edges
   downtown: [0.58, 0.70]  # x, z of the towers; flats around them, houses further out
   bridges: [0.62, 0.78]   # rows (z) where a street may cross the river
+  cars: 36                # optional: how many cars drive around (default 36)
 ```
 
 Streets follow the river's bends, and the town's edge is ragged: `x` and `z` are
@@ -100,6 +101,10 @@ with the source is drawn as a gravel riverbed.
 Each `bridges` row gets a bridge. Its piers stand in the river and block some of
 the flow. The deck hangs clear until the water rises to it; then the current
 wears it out, and a section also falls if a pier under it is swept away.
+
+Cars drive the streets and bridges, and turn round at deep water, a fallen bridge
+or a block or wall in the road. Water about 1.3 deep lifts them, and from then on
+they go where it takes them.
 Streets are painted on the land, so they wash away with it.
 
 **Erosion.** Fast, shallow water digs up the ground, carries the soil along and
