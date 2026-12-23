@@ -6,6 +6,7 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use crate::config::AppConfig;
 
 mod ball;
+mod city;
 mod config;
 mod erosion;
 mod flood;

@@ -369,10 +369,11 @@ mod tests {
         let level = LoadedLevel {
             name: "Earth Dam".into(),
             heights: (0..W * D).map(|i| earth_dam_height(i % W, i / W)).collect(),
-            source: SourceConfig { x: 0.5, z: 0.18, radius: 2, rate: 8.0, map_rain: 0.0 },
+            source: SourceConfig { x: 0.5, z: 0.18, radius: 2, rate: 8.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
             objects: vec![ObjectConfig { x: 0.5, z: 0.42, weight: 500.0 }],
             scenery: vec![SceneryKind::Trees, SceneryKind::City],
             erosion: 1.0,
+            water: None, city: None,
         };
         level::write_template("levels/earth-dam.yaml", &level, W, D).unwrap();
     }
@@ -397,7 +398,7 @@ mod tests {
             Sim {
                 land: Terrain::new(l.heights),
                 soil: Soil::new(erosion.unwrap_or(l.erosion)),
-                depth: vec![0.0; W * D],
+                depth: l.water.unwrap_or_else(|| vec![0.0; W * D]),
                 flow: vec![Vec2::ZERO; W * D],
                 source: Source::from_config(&l.source),
                 frame: 0,
@@ -579,7 +580,7 @@ mod tests {
     #[ignore]
     fn all_levels_keep_their_shape() {
         std::thread::scope(|scope| {
-            for name in ["badlands", "cascades", "highland-lake", "monsoon", "river-delta", "town-in-peril", "winding-river"] {
+            for name in ["badlands", "cascades", "highland-lake", "monsoon", "river-city", "river-delta", "town-in-peril", "winding-river"] {
                 scope.spawn(move || keeps_its_shape(name, 5.0));
             }
         });
