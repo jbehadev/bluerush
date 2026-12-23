@@ -22,7 +22,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 
-use crate::flood::{idx, smoothstep, CELL, D, W};
+use crate::flood::{cell_to_world, idx, smoothstep, CELL, D, W};
 use crate::scenery::hash01;
 use crate::terrain::{ground_at, Paving};
 
@@ -207,6 +207,15 @@ impl CityPlan {
 
     pub(crate) fn crossing(&self, (i, j): Node) -> Vec2 {
         self.place(Vec2::new(i as f32, j as f32))
+    }
+
+    /// Where each bridge starts and ends (world x, z).
+    pub(crate) fn bridge_ends(&self) -> Vec<(Vec2, Vec2)> {
+        let at = |n: Node| {
+            let p = self.crossing(n);
+            cell_to_world(p.x, p.y)
+        };
+        self.bridges.iter().map(|&(a, b)| (at(a), at(b))).collect()
     }
 
     fn nodes(&self) -> impl Iterator<Item = Node> + use<> {
@@ -465,7 +474,7 @@ mod tests {
     use super::*;
     use crate::flood::{edge_rim, storm_frame, Source, FLOW_TO_SPEED, DT};
     use crate::level::{self, LoadedLevel, ObjectConfig, SourceConfig};
-    use crate::scenery::SceneryKind;
+    use crate::scenery::{floor_with_piers, SceneryKind};
 
     // --- River City's land --------------------------------------------------
 
@@ -521,20 +530,22 @@ mod tests {
                 x: river_x(12.0) / wm, z: 12.0 / dm, radius: 2, rate: 80.0, map_rain: 0.0, start: 0.06, ramp: 130.0,
         };
         let heights: Vec<f32> = (0..W * D).map(|i| river_city_height(i % W, i / W)).collect();
+        let city = CityConfig {
+            x: [42.0 / wm, 262.0 / wm],
+            z: [152.0 / dm, 276.0 / dm],
+            downtown: [186.0 / wm, 208.0 / dm],
+            bridges: vec![188.0 / dm, 236.0 / dm],
+        };
+        let plan = CityPlan::new(&city, (source.x, source.z), &heights);
         let level = LoadedLevel {
             name: "River City".into(),
-            water: Some(settled_river(&heights, &Source::from_config(&source), 240.0)),
+            water: Some(settled_river(&floor_with_piers(&heights, &plan), &Source::from_config(&source), 240.0)),
             heights,
             source,
             objects: vec![ObjectConfig { x: river_x(130.0) / wm, z: 130.0 / dm, weight: 150.0 }],
             scenery: vec![SceneryKind::Trees, SceneryKind::City],
             erosion: level::DEFAULT_EROSION,
-            city: Some(CityConfig {
-                x: [42.0 / wm, 262.0 / wm],
-                z: [152.0 / dm, 276.0 / dm],
-                downtown: [186.0 / wm, 208.0 / dm],
-                bridges: vec![188.0 / dm, 236.0 / dm],
-            }),
+            city: Some(city),
         };
         level::write_template("levels/river-city.yaml", &level, W, D).unwrap();
     }
@@ -549,20 +560,21 @@ mod tests {
     fn the_river_runs_then_rises_then_floods_the_city() {
         let (l, plan) = river_city();
         let source = Source::from_config(&l.source);
+        let floor = floor_with_piers(&l.heights, &plan);
         let mut depth = l.water.clone().expect("the river is there from the start");
         let mut flow = vec![Vec2::ZERO; W * D];
         let lots = plan.lots();
         let flooded = |depth: &[f32], over: f32| lots.iter().filter(|b| depth[idx(b.cell().0, b.cell().1)] > over).count() as f32 / lots.len() as f32;
-        let at_bridge = idx(river_x(188.0).round() as usize, 188);
+        let mid_town = idx(river_x(212.0).round() as usize, 212); // between the bridges
         // (secs, river depth, share wet, share deep)
-        let mut log = vec![(0, depth[at_bridge], flooded(&depth, 0.1), flooded(&depth, 1.0))];
+        let mut log = vec![(0, depth[mid_town], flooded(&depth, 0.1), flooded(&depth, 1.0))];
         for n in 1..=180 * 60 {
-            storm_frame(&mut depth, &l.heights, &source, n as f32 * DT, &mut flow);
+            storm_frame(&mut depth, &floor, &source, n as f32 * DT, &mut flow);
             if n == 60 {
-                assert!(flow[at_bridge].length() * FLOW_TO_SPEED > 2.0, "the river stands still");
+                assert!(flow[mid_town].length() * FLOW_TO_SPEED > 2.0, "the river stands still");
             }
             if n % 1200 == 0 {
-                log.push((n / 60, depth[at_bridge], flooded(&depth, 0.1), flooded(&depth, 1.0)));
+                log.push((n / 60, depth[mid_town], flooded(&depth, 0.1), flooded(&depth, 1.0)));
             }
         }
         for (s, d, wet, deep) in &log {

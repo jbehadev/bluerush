@@ -144,7 +144,7 @@ pub(crate) fn pour_dirt(height: &mut [f32], cx: usize, cz: usize, amount: f32) {
 /// One frame of erosion. Ground under an `obstacle` (a wall, block or building)
 /// is shielded from the current. The outermost cells never change, so the map
 /// always meets the land around it. Returns whether any ground moved.
-fn erode(land: &mut Terrain, soil: &mut Soil, depth: &[f32], flow: &[Vec2], obstacle: &[f32]) -> bool {
+pub(crate) fn erode(land: &mut Terrain, soil: &mut Soil, depth: &[f32], flow: &[Vec2], obstacle: &[f32]) -> bool {
     let dug = dig_and_settle(land, soil, depth, flow, obstacle);
     drift(soil, depth, flow);
     let slid = slump(land);

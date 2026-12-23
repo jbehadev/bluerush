@@ -33,11 +33,14 @@
 //!   * Fallen trees and chunks become `Debris` and float off on the current.
 //!   * R (drain) puts all the scenery back.
 
+mod bridge;
+
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::ui::Pressed;
 use bevy::ui_widgets::Button;
+use bridge::Bridge;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2, TAU};
 
@@ -45,7 +48,7 @@ use crate::flood::{
     cell_of, cell_to_world, idx, predict_wet, smoothstep, Blocker, Paused, Source, Water, BTN_OFF, CELL, D, DT,
     POUR_ON, W, WET,
 };
-use crate::city::{City, CityPlan, LotKind, FLOOR};
+use crate::city::{City, CityPlan, LotKind, FLOOR, ROAD_HALF};
 use crate::erosion::Bedding;
 use crate::terrain::{ground_at, height_fraction, terrain_normal, Terrain, GROUND_SAND_LINE};
 
@@ -205,6 +208,7 @@ struct RuinPiece {
 #[derive(Debug, Default)]
 struct SceneryPlan {
     buildings: Vec<Building>,
+    bridges: Vec<Bridge>,
     ruins: Vec<RuinPiece>,
     trees: Vec<TreeSpot>,
 }
@@ -287,7 +291,11 @@ fn plan_scenery(t: &[f32], wet: &[bool], active: &ActiveScenery, city: Option<&C
     let mut plan = SceneryPlan::default();
     if active.has(SceneryKind::City) {
         plan.buildings = match city {
-            Some(city) => build_city(t, city, &mut taken),
+            Some(city) => {
+                plan.bridges = city.bridge_ends().into_iter().map(|ends| Bridge::new(t, ends)).collect();
+                plan.bridges.iter().flat_map(Bridge::cells).for_each(|c| taken.0[c] = true);
+                build_city(t, city, &mut taken)
+            }
             None => plan_city(t, &mut taken),
         };
     }
@@ -386,6 +394,14 @@ fn town_center(t: &[f32], taken: &Occupancy) -> Option<(usize, usize)> {
 /// A grid town around `town_center`: lots in rows and columns with every
 /// third row/column left as a street, a ragged edge, and taller buildings
 /// toward the middle.
+/// The ground of a planned city with its bridges' piers standing on it, as the
+/// water meets it. For running the river without the game.
+#[cfg(test)]
+pub(crate) fn floor_with_piers(ground: &[f32], city: &CityPlan) -> Vec<f32> {
+    let bridges: Vec<Bridge> = city.bridge_ends().into_iter().map(|ends| Bridge::new(ground, ends)).collect();
+    bridge::with_piers(&bridges, ground)
+}
+
 /// Turn a planned city's lots into buildings, and keep its streets clear.
 fn build_city(t: &[f32], city: &CityPlan, taken: &mut Occupancy) -> Vec<Building> {
     let mut buildings = Vec::new();
@@ -738,7 +754,7 @@ impl Plugin for SceneryPlugin {
                     update_scenery_highlight,
                     // `Terrain` + `Source` are inserted by flood's setup; wait for them.
                     rebuild_scenery.run_if(resource_exists::<Terrain>).run_if(resource_exists::<Source>),
-                    (settle_scenery, wear_scenery, collapse_scenery, drift_debris)
+                    (settle_scenery, wear_scenery, bridge::wear_decks, bridge::drop_decks, collapse_scenery, drift_debris)
                         .chain()
                         .run_if(resource_exists::<Water>)
                         .run_if(|paused: Res<Paused>| !paused.0),
@@ -841,6 +857,21 @@ struct SceneryAssets {
     roofs: [Handle<StandardMaterial>; 3],
     stone: Handle<StandardMaterial>,
     moss: Handle<StandardMaterial>,
+    asphalt: Handle<StandardMaterial>,
+    road_paint: Handle<StandardMaterial>,
+}
+
+#[cfg(test)]
+impl SceneryAssets {
+    /// Nothing but default handles, for tests that spawn scenery without drawing it.
+    fn blank() -> Self {
+        SceneryAssets {
+            cube: default(), column: default(), pyramid: default(), trunk: default(), crown: default(),
+            cone_low: default(), cone_high: default(), bark: default(), leaves: default(), needles: default(),
+            walls: default(), facades: Vec::new(), roofs: default(), stone: default(), moss: default(),
+            asphalt: default(), road_paint: default(),
+        }
+    }
 }
 
 /// A unit box with `floors` rows of windows on each side. The windows are
@@ -915,6 +946,8 @@ fn setup_scenery_assets(
         roofs: [matte(0.62, 0.26, 0.18), matte(0.46, 0.31, 0.22), matte(0.34, 0.35, 0.39)],
         stone: matte(0.63, 0.61, 0.56),
         moss: matte(0.47, 0.51, 0.38),
+        asphalt: matte(0.26, 0.26, 0.27),
+        road_paint: matte(0.85, 0.76, 0.38),
         facades: (1..=MAX_FLOORS).map(|n| meshes.add(facade(n))).collect(),
         cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         column: meshes.add(faceted(Cylinder::new(0.5, 1.0).mesh().resolution(8).build())),
@@ -942,7 +975,7 @@ fn rebuild_scenery(
     mut commands: Commands,
     terrain: Res<Terrain>,
     source: Res<Source>,
-    water: Res<Water>,
+    mut water: ResMut<Water>,
     city: Res<City>,
     active: Res<ActiveScenery>,
     assets: Res<SceneryAssets>,
@@ -977,6 +1010,13 @@ fn rebuild_scenery(
     let plan = plan_scenery(ground, &wet, &active, city.0.as_ref());
     for b in &plan.buildings {
         spawn_building(&mut commands, &assets, ground, b);
+    }
+    for b in &plan.bridges {
+        // Water left inside a new pier would burst out and knock it over.
+        for c in b.all_pier_cells() {
+            water.depth[c] = 0.0;
+        }
+        bridge::spawn_bridge(&mut commands, &assets, ground, b);
     }
     if !plan.ruins.is_empty() {
         spawn_ruins(&mut commands, &assets, ground, &plan.ruins);
