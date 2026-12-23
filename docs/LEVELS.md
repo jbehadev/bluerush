@@ -82,7 +82,8 @@ the ground is. The default (0.15) is firm: a big flood scars the land but the
 level keeps its shape. At 1 a dam of earth washes out within a minute of water
 going over it (see the Earth Dam level). Cliffs you paint (steeper than about
 53°) are rock and never wear, ground under walls, blocks and buildings is
-shielded, and R puts the land back.
+shielded, and R puts the land back. Dirt the player pours is always loose,
+whatever the level's `erosion`.
 
 **Map-wide rain.** Set `map_rain` and the storm rains on the whole map, not
 just the cloud's patch: rain runs off the hills, gathers in the valleys and

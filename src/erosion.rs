@@ -13,7 +13,10 @@
 //! How easily the ground gives way is up to the level (`erosion:` in its yaml), and
 //! bare rock — ground the level made steep, drawn grey — doesn't wear at all.
 //!
-//! Soil is never made or lost: what leaves the ground is `carried` until it
+//! Ground above the height the level started with — dirt the player poured, or
+//! soil the water dropped — is always loose, down to the level's own ground.
+//!
+//! Soil is never made or lost by the water: what leaves the ground is `carried` until it
 //! settles again or runs off the front edge (`washed_away`).
 
 use bevy::prelude::*;
@@ -21,6 +24,7 @@ use bevy::prelude::*;
 use crate::flood::{idx, Obstacle, Paused, Water, CELL, D, W};
 use crate::terrain::Terrain;
 
+const LOOSE: f32 = 1.0; // erodibility of loose soil
 const POWER_MIN: f32 = 0.03; // stream power loose soil shrugs off (harder ground: more, in proportion)
 const POWER_MAX: f32 = 3.0; // more power than this digs no faster (tames spikes)
 const SCOUR_DEPTH: f32 = 7.0; // water deeper than this has less and less grip on the ground
@@ -32,6 +36,10 @@ const DRY: f32 = 0.01; // shallower than this can't carry anything
 const TALUS: f32 = CELL * 1.1; // steepest step between neighbouring cells loose soil holds
 const ROCK: f32 = CELL * 1.33; // ground the level made at least this steep (per cell) is rock (cf. GROUND_ROCK_SLOPE)
 const SLUMP: f32 = 0.2; // share of the excess that slides each frame
+
+/// The Pour Dirt tool: height added per second at the middle of the heap.
+pub(crate) const DIRT_RATE: f32 = 40.0;
+const DIRT_R: f32 = 4.0; // radius (cells) the dirt lands in, thinning to nothing at the edge
 
 /// Soil on the move.
 #[derive(Resource)]
@@ -74,13 +82,23 @@ pub(crate) fn step_erosion(
     }
 }
 
+/// Drop dirt on the ground around cell (cx, cz): `amount` of height in the
+/// middle, thinning out to the sides. `slump` then lets the heap spread. The
+/// map's outermost cells stay as they are, to keep meeting the land around it.
+pub(crate) fn pour_dirt(height: &mut [f32], cx: usize, cz: usize, amount: f32) {
+    let r = DIRT_R as usize;
+    for z in cz.saturating_sub(r).max(1)..=(cz + r).min(D - 2) {
+        for x in cx.saturating_sub(r).max(1)..=(cx + r).min(W - 2) {
+            let dist = Vec2::new(x as f32 - cx as f32, z as f32 - cz as f32).length();
+            height[idx(x, z)] += amount * (1.0 - dist / DIRT_R).max(0.0);
+        }
+    }
+}
+
 /// One frame of erosion. Ground under an `obstacle` (a wall, block or building)
 /// is shielded from the current. The outermost cells never change, so the map
 /// always meets the land around it. Returns whether any ground moved.
 fn erode(land: &mut Terrain, soil: &mut Soil, depth: &[f32], flow: &[Vec2], obstacle: &[f32]) -> bool {
-    if soil.erodibility <= 0.0 {
-        return false;
-    }
     let dug = dig_and_settle(land, soil, depth, flow, obstacle);
     drift(soil, depth, flow);
     let slid = slump(land);
@@ -95,7 +113,6 @@ fn dig_and_settle(
     flow: &[Vec2],
     obstacle: &[f32],
 ) -> bool {
-    let erodibility = soil.erodibility;
     let old = land.height.clone(); // every cell sees the ground as the frame began
     let surface = |i: usize| old[i] + obstacle[i] + depth[i];
     // Stream power per cell, then averaged with its neighbours. A furrow one
@@ -133,16 +150,26 @@ fn dig_and_settle(
                 }
                 continue;
             }
+            // Loose soil lying on top of the level's own ground (and nothing under
+            // a wall, or solid rock, can be dug).
+            let loose = (old[i] - land.original[i]).max(0.0);
+            let (erodibility, diggable) = if loose > 0.0 && soil.erodibility < LOOSE {
+                (LOOSE, loose)
+            } else if is_rock(&land.original, i) {
+                (soil.erodibility, 0.0)
+            } else {
+                (soil.erodibility, f32::INFINITY)
+            };
             let capacity = CARRY * erodibility * (power(i) - POWER_MIN / erodibility).max(0.0);
             // Positive: ground → water. Negative: water → ground.
             let mut take = 0.0;
             if capacity > carried {
-                if obstacle[i] <= 0.0 && !is_rock(&land.original, i) {
+                if obstacle[i] <= 0.0 {
                     // Never dig below the lowest neighbour: water can't scour a
                     // pit it couldn't then run out of. A cut works its way
                     // back upstream from the low end, like a real gully.
                     let lowest = old[i - 1].min(old[i + 1]).min(old[i - W]).min(old[i + W]);
-                    take = ((capacity - carried) * PICKUP).min((old[i] - lowest).max(0.0) * MAX_BITE);
+                    take = ((capacity - carried) * PICKUP).min((old[i] - lowest).max(0.0) * MAX_BITE).min(diggable);
                 }
             } else {
                 // Drop some, but never pile soil above the water it settles out of.
@@ -493,6 +520,50 @@ mod tests {
         assert!(dig(2.0, 0.0) > 0.0);
         assert_eq!(dig(2.0, 5.0), 0.0, "a wall shields the ground under it");
         assert_eq!(dig(ROCK + 1.0, 0.0), 0.0, "a cliff the level made is rock");
+    }
+
+    #[test]
+    fn poured_dirt_heaps_up_and_slumps_to_a_slope_it_can_hold() {
+        let mut land = slope(0.0);
+        let mut soil = Soil::new(0.0); // even where the level's own ground never wears
+        let (dry, still) = (vec![0.0; W * D], vec![Vec2::ZERO; W * D]);
+        let (cx, cz) = (W / 2, D / 2);
+        for _ in 0..180 {
+            pour_dirt(&mut land.height, cx, cz, DIRT_RATE * DT);
+            erode(&mut land, &mut soil, &dry, &still, &dry);
+        }
+        let top = land.height[idx(cx, cz)] - 50.0;
+        assert!((15.0..60.0).contains(&top), "3 seconds of pouring makes a heap {top} high");
+        for _ in 0..3000 {
+            erode(&mut land, &mut soil, &dry, &still, &dry);
+        }
+        let steepest = (cx - 30..cx + 30).map(|x| (land.height[idx(x, cz)] - land.height[idx(x + 1, cz)]).abs());
+        assert!(steepest.fold(0.0, f32::max) <= TALUS + 0.05, "the heap is still too steep");
+    }
+
+    #[test]
+    fn pouring_at_the_map_edge_leaves_the_border_alone() {
+        let mut land = slope(0.0);
+        pour_dirt(&mut land.height, 0, D - 1, 5.0);
+        assert_eq!(land.height[idx(0, D - 1)], 50.0);
+        assert!(land.height[idx(1, D - 2)] > 50.0);
+    }
+
+    /// Dirt poured on firm ground washes off it, and the ground is left as it was.
+    #[test]
+    fn dirt_washes_away_but_the_ground_under_it_does_not() {
+        let mut land = slope(0.5);
+        let i = idx(W / 2, D / 2);
+        land.height[i] += 2.0;
+        let mut soil = Soil::new(0.0);
+        let flow = vec![Vec2::new(0.0, 2.0); W * D];
+        let none = vec![0.0; W * D];
+        for _ in 0..2000 {
+            soil.carried.fill(0.0); // the current takes it away
+            dig_and_settle(&mut land, &mut soil, &vec![1.0; W * D], &flow, &none);
+        }
+        assert!(land.height[i] - land.original[i] < 0.05, "dirt left: {}", land.height[i] - land.original[i]);
+        assert!(land.height.iter().zip(&land.original).all(|(h, o)| h >= o), "firm ground was dug");
     }
 
     #[test]

@@ -208,7 +208,7 @@ per-vertex colour lerps **light brown (low streambed) → green (high banks)** o
 | `Space` | pause / resume the simulation |
 | `R` | drain all water |
 
-Left panel: **OBJECTS** weight buttons (200–5000 kg), **Pour Water**, **Erase**,
+Left panel: **OBJECTS** weight buttons (200–5000 kg), **Pour Water**, **Pour Dirt**, **Erase**,
 and **WAVE** patterns (Flood / Sine / Random / Off). The cursor shows a placement
 preview — a wireframe box sized to the selected weight, or a marker for
 pour/erase (`draw_placement_cursor`).

@@ -866,6 +866,14 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
 - **Rust/Bevy** — `bypass_change_detection` + `set_changed` to report only real changes;
   `set_if_neq`; `std::thread::scope` to run levels side by side in a test.
 
+### Session 37b (Pour Dirt tool)
+- **Pour Dirt** panel button — hold to heap dirt under the cursor (`erosion::pour_dirt`); the existing
+  `slump` spreads the heap. Poured or dropped soil (ground above `Terrain::original`) is always loose,
+  so it washes away even on firm levels while the ground under it keeps its own strength.
+- **Aim** — `tool_hit` aims dirt at the ground without the heap; otherwise the growing heap
+  catches the mouse ray and the aim creeps toward the camera.
+- Tests: 86 (+3: heap slumps to a stable slope, map border untouched, dirt washes off firm ground).
+
 ## What Comes Next
 - **Undermining (next)** — buildings and walls collapse when the soil beside them washes away
   (reuse `wear`); would suit Town in Peril.

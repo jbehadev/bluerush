@@ -460,6 +460,7 @@ pub(crate) struct Obstacle(pub(crate) Vec<f32>);
 enum SelectedTool {
     Object(f32),
     Pour,
+    Dirt,
     Erase,
     Pump,
 }
@@ -512,6 +513,8 @@ struct OrbitCamera {
 struct WeightButton(f32);
 #[derive(Component)]
 struct PourButton;
+#[derive(Component)]
+struct DirtButton;
 #[derive(Component)]
 struct EraseButton;
 #[derive(Component)]
@@ -721,6 +724,24 @@ fn cursor_hit(
         t += step;
     }
     None
+}
+
+/// Where `tool` acts: the point the cursor looks at. For dirt that's the point
+/// on the ground *without* what has been heaped on it — otherwise the heap
+/// growing under the cursor would keep pulling the aim toward the camera.
+fn tool_hit(
+    tool: SelectedTool,
+    window: &Window,
+    camera: &Camera,
+    cam_t: &GlobalTransform,
+    terrain: &Terrain,
+    water: &Water,
+) -> Option<Vec3> {
+    if tool != SelectedTool::Dirt {
+        return cursor_hit(window, camera, cam_t, &terrain.height, water);
+    }
+    let bare: Vec<f32> = terrain.height.iter().zip(&terrain.original).map(|(h, o)| h.min(*o)).collect();
+    cursor_hit(window, camera, cam_t, &bare, water)
 }
 
 fn spawn_object(
@@ -951,6 +972,7 @@ impl Plugin for FloodPlugin {
                 (
                     handle_weight_buttons,
                     handle_pour_button,
+                    handle_dirt_button,
                     handle_erase_button,
                     handle_pump_button,
                     handle_wave_buttons,
@@ -1376,7 +1398,7 @@ fn handle_click(
     windows: Query<&Window>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     tool: Res<SelectedTool>,
-    terrain: Res<Terrain>,
+    mut terrain: ResMut<Terrain>,
     mut water: ResMut<Water>,
     assets: Res<ObjectAssets>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1392,7 +1414,7 @@ fn handle_click(
     }
     let Ok(window) = windows.single() else { return };
     let Ok((camera, cam_t)) = cameras.single() else { return };
-    let hit = cursor_hit(window, camera, cam_t, &terrain.height, &water);
+    let hit = tool_hit(*tool, window, camera, cam_t, &terrain, &water);
 
     // Block and pump tools: the press only remembers where the drag began; the
     // release decides — for blocks a short drag drops one block and a long one
@@ -1437,6 +1459,12 @@ fn handle_click(
                 if gx >= 0 && gz >= 0 && gx < W as i32 && gz < D as i32 {
                     add_water(&mut water, gx as usize, gz as usize, 3, POUR_RATE * DT, -2.0);
                 }
+            }
+        }
+        SelectedTool::Dirt => {
+            if mouse.pressed(MouseButton::Left) {
+                let (gx, gz) = cell_of(Vec2::new(hit.x, hit.z));
+                erosion::pour_dirt(&mut terrain.height, gx, gz, erosion::DIRT_RATE * DT);
             }
         }
         SelectedTool::Object(_) | SelectedTool::Pump => {} // handled above
@@ -1484,6 +1512,8 @@ fn handle_click(
 pub(crate) const BTN_OFF: Color = Color::srgb(0.22, 0.24, 0.30);
 const BTN_ON: Color = Color::srgb(0.85, 0.72, 0.20);
 const POUR_OFF: Color = Color::srgb(0.15, 0.35, 0.55);
+const DIRT_OFF: Color = Color::srgb(0.34, 0.24, 0.15);
+const DIRT_ON: Color = Color::srgb(0.72, 0.50, 0.30);
 pub(crate) const POUR_ON: Color = Color::srgb(0.25, 0.65, 0.95);
 const PUMP_OFF: Color = Color::srgb(0.30, 0.32, 0.36);
 const PUMP_ON: Color = Color::srgb(0.60, 0.64, 0.72);
@@ -1636,6 +1666,27 @@ fn setup_ui(mut commands: Commands, library: Res<LevelLibrary>) {
                 .with_children(|b| {
                     b.spawn((
                         Text::new("Pour Water"),
+                        TextFont { font_size: FontSize::Px(11.0), ..default() },
+                        TextColor(Color::WHITE),
+                    ));
+                });
+            panel
+                .spawn((
+                    Button,
+                    Node {
+                        width: Val::Percent(100.0),
+                        height: Val::Px(26.0),
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        margin: UiRect::top(Val::Px(2.0)),
+                        ..default()
+                    },
+                    BackgroundColor(DIRT_OFF),
+                    DirtButton,
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        Text::new("Pour Dirt"),
                         TextFont { font_size: FontSize::Px(11.0), ..default() },
                         TextColor(Color::WHITE),
                     ));
@@ -1806,6 +1857,15 @@ fn handle_pour_button(
     }
 }
 
+fn handle_dirt_button(
+    q: Query<(), (Added<Pressed>, With<DirtButton>)>,
+    mut tool: ResMut<SelectedTool>,
+) {
+    if !q.is_empty() {
+        *tool = SelectedTool::Dirt;
+    }
+}
+
 fn handle_erase_button(
     q: Query<(), (Added<Pressed>, With<EraseButton>)>,
     mut tool: ResMut<SelectedTool>,
@@ -1972,6 +2032,16 @@ fn update_tool_highlight(
         &mut BackgroundColor,
         (With<PumpButton>, Without<WeightButton>, Without<PourButton>, Without<EraseButton>),
     >,
+    mut dirt: Query<
+        &mut BackgroundColor,
+        (
+            With<DirtButton>,
+            Without<WeightButton>,
+            Without<PourButton>,
+            Without<EraseButton>,
+            Without<PumpButton>,
+        ),
+    >,
 ) {
     if !tool.is_changed() {
         return;
@@ -1981,6 +2051,9 @@ fn update_tool_highlight(
     }
     for mut bg in &mut pour {
         *bg = BackgroundColor(if *tool == SelectedTool::Pour { POUR_ON } else { POUR_OFF });
+    }
+    for mut bg in &mut dirt {
+        *bg = BackgroundColor(if *tool == SelectedTool::Dirt { DIRT_ON } else { DIRT_OFF });
     }
     for mut bg in &mut erase {
         let on = Color::srgb(0.90, 0.35, 0.30);
@@ -2115,7 +2188,7 @@ fn camera_controls(
 }
 
 /// Draw a wireframe preview at the cursor showing where (and how big) the next
-/// placement lands: a box sized to the selected weight, or a flat square for Pour.
+/// placement lands: a box sized to the selected weight, or a flat square for pouring.
 fn draw_placement_cursor(
     windows: Query<&Window>,
     cameras: Query<(&Camera, &GlobalTransform)>,
@@ -2127,7 +2200,7 @@ fn draw_placement_cursor(
 ) {
     let Ok(window) = windows.single() else { return };
     let Ok((camera, cam_t)) = cameras.single() else { return };
-    let Some(hit) = cursor_hit(window, camera, cam_t, &terrain.height, &water) else { return };
+    let Some(hit) = tool_hit(*tool, window, camera, cam_t, &terrain, &water) else { return };
     let (gx, gz) = cell_of(Vec2::new(hit.x, hit.z));
     let ground = terrain.height[idx(gx, gz)];
 
@@ -2189,8 +2262,8 @@ fn draw_placement_cursor(
             edge(b11, t11, col);
             edge(b01, t01, col);
         }
-        SelectedTool::Pour => {
-            let col = Color::srgb(0.30, 0.80, 1.0);
+        SelectedTool::Pour | SelectedTool::Dirt => {
+            let col = if *tool == SelectedTool::Dirt { DIRT_ON } else { Color::srgb(0.30, 0.80, 1.0) };
             let y = ground + 0.5;
             let s = 12.0;
             let p = |dx: f32, dz: f32| Vec3::new(hit.x + dx, y, hit.z + dz);
