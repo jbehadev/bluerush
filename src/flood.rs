@@ -32,6 +32,7 @@ use std::collections::HashMap;
 
 use crate::ball::{is_ball, spawn_ball, Ball, BALL_SIZE, BALL_WEIGHT};
 use crate::city::{City, CityPlan};
+use crate::goal::Goal;
 use crate::erosion::{self, Bedding, Soil};
 use crate::level::{self, LoadedLevel, ObjectConfig, SourceConfig};
 use crate::terrain::{
@@ -100,7 +101,7 @@ const PUMP_HOUSING: Vec3 = Vec3::new(8.0, 6.0, 8.0); // size of the box at each 
 const PIPE_RADIUS: f32 = 1.5;
 const PIPE_CLEARANCE: f32 = 4.0; // how far the pipe runs above the highest ground along its route
 
-const PANEL_WIDTH: f32 = 120.0; // left toolbar width (world clicks under it are ignored)
+pub(crate) const PANEL_WIDTH: f32 = 120.0; // left toolbar width (world clicks under it are ignored)
 const WEIGHTS: [f32; 5] = [200.0, 500.0, 1000.0, 2000.0, 5000.0]; // selectable object weights
 const SINE_FREQ: f32 = 1.2; // rad/sec for the Sine wave pattern
 const RANDOM_INTERVAL: f32 = 0.6; // seconds between re-rolls for the Random wave pattern
@@ -111,6 +112,7 @@ const SURGE_MULT: f32 = 5.0; // extra source output (× SOURCE rate) during a su
 // Rain falls over a patch this many times wider than the level's source radius
 // (same total water), so it spreads out instead of piling into a hill.
 const RAIN_SPREAD: f32 = 2.5;
+const STORM_EASE: f32 = 25.0; // seconds a storm takes to die down once it passes
 const RAIN_RATE_SCALE: f32 = 0.75; // overall rain volume vs each level's yaml `rate` (all levels)
 const FLOW_RATE: f32 = 0.5; // fraction of the surface gap equalised per iteration
 const FLOW_ITERS: usize = 8; // flow iterations per frame (faster spreading = no spike)
@@ -199,7 +201,7 @@ fn builtin_level() -> LoadedLevel {
     LoadedLevel {
         name: "Valley".into(),
         heights,
-        source: SourceConfig { x: fx(channel_center(4)), z: fz(4), radius: SOURCE_R, rate: SOURCE_RATE, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+        source: SourceConfig { x: fx(channel_center(4)), z: fz(4), radius: SOURCE_R, rate: SOURCE_RATE, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
         objects: vec![
             ObjectConfig { x: fx(channel_center(D / 2)), z: fz(D / 2), weight: 4000.0 },
             ObjectConfig { x: fx(channel_center(D / 3)), z: fz(D / 3), weight: 150.0 },
@@ -207,7 +209,7 @@ fn builtin_level() -> LoadedLevel {
         ],
         scenery: vec![SceneryKind::Trees, SceneryKind::City],
         erosion: level::DEFAULT_EROSION,
-        water: None, city: None,
+        water: None, city: None, goal: None,
     }
 }
 
@@ -274,6 +276,8 @@ pub(crate) struct Source {
     pub(crate) start: f32,
     /// Seconds the storm takes to build to its full rate.
     pub(crate) ramp: f32,
+    /// Seconds after which it passes (0 = never).
+    pub(crate) lasts: f32,
 }
 
 impl Source {
@@ -287,6 +291,7 @@ impl Source {
             map_rain: c.map_rain,
             start: c.start,
             ramp: c.ramp,
+            lasts: c.lasts,
         }
     }
 }
@@ -491,6 +496,23 @@ enum SelectedTool {
     Pump,
 }
 
+impl Wave {
+    /// Is the storm running as the level means it to?
+    pub(crate) fn is_steady(&self) -> bool {
+        self.pattern == WavePattern::Flood
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop(&mut self) {
+        self.pattern = WavePattern::Off;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restart(&mut self) {
+        self.pattern = WavePattern::Flood;
+    }
+}
+
 /// How the water source feeds the stream.
 #[derive(Clone, Copy, PartialEq)]
 enum WavePattern {
@@ -513,7 +535,7 @@ impl WavePattern {
 }
 
 #[derive(Resource)]
-struct Wave {
+pub(crate) struct Wave {
     pattern: WavePattern,
     rng_level: f32,  // current Random multiplier
     since_roll: f32, // seconds since the last Random re-roll
@@ -569,8 +591,8 @@ pub(crate) struct Paused(pub(crate) bool);
 /// How long the storm has been building (sim seconds — stops while paused).
 /// Reset on a level switch and by the drain key.
 #[derive(Resource, Default)]
-struct Storm {
-    elapsed: f32,
+pub(crate) struct Storm {
+    pub(crate) elapsed: f32,
 }
 
 /// How hard it's raining right now, as a multiple of the level's base rate
@@ -1052,6 +1074,53 @@ impl Plugin for FloodPlugin {
     }
 }
 
+/// The game's rules without a window: the level at `path`, its scenery, cars and
+/// goal, one frame per `app.update()`. For playing a level in tests.
+#[cfg(test)]
+pub(crate) fn headless(path: &str) -> App {
+    let l = level::load(path, W, D).unwrap();
+    let plan = l.city.as_ref().map(|c| CityPlan::new(c, (l.source.x, l.source.z), &l.heights));
+    let mut water = Water::uniform(0.0, Vec2::ZERO);
+    water.start = l.water.unwrap_or_else(|| vec![0.0; W * D]);
+    water.reset();
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .insert_resource(Wave { pattern: WavePattern::Flood, rng_level: 1.0, since_roll: 0.0 })
+        .insert_resource(Paused(false))
+        .insert_resource(Surge::default())
+        .init_resource::<Storm>()
+        .init_resource::<Rainfall>()
+        .insert_resource(ObjectAssets { cube: default(), pipe: default() })
+        .insert_resource(Obstacle(vec![0.0; W * D]))
+        .insert_resource(Terrain::new(l.heights))
+        .insert_resource(Soil::new(l.erosion))
+        .insert_resource(water)
+        .insert_resource(City(plan))
+        .insert_resource(Goal::new(l.goal))
+        .insert_resource(Source::from_config(&l.source))
+        .add_plugins((crate::scenery::SceneryPlugin, crate::cars::CarsPlugin, crate::goal::GoalPlugin))
+        .insert_resource(ActiveScenery(l.scenery))
+        .add_systems(
+            Update,
+            (drain_on_key, run_source, run_pumps, build_obstacles, wear_walls, step_flow, erosion::step_erosion, object_physics, object_collision)
+                .chain(),
+        );
+    app
+}
+
+/// Build a wall as the player would.
+#[cfg(test)]
+pub(crate) fn build_wall(world: &mut World, a: Vec2, b: Vec2, weight: f32) {
+    let ground = world.resource::<Terrain>().height.clone();
+    world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+        spawn_wall(&mut world.commands(), default(), &mut materials, &ground, a, b, weight);
+    });
+    world.flush();
+}
+
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -1127,6 +1196,7 @@ fn setup(
         terrain.paving = plan.paving();
     }
     commands.insert_resource(City(city));
+    commands.insert_resource(Goal::new(loaded.goal));
     let terrain_mesh = meshes.add(build_terrain_mesh(&terrain));
     commands.insert_resource(TerrainMesh(terrain_mesh.clone()));
     let surround_mesh = meshes.add(surround::build_surround_mesh(&terrain));
@@ -2012,7 +2082,7 @@ fn handle_level_option(
 fn switch_level(
     mut pending: ResMut<PendingLevel>,
     library: Res<LevelLibrary>,
-    (mut terrain, mut soil, mut city): (ResMut<Terrain>, ResMut<Soil>, ResMut<City>),
+    (mut terrain, mut soil, mut city, mut goal): (ResMut<Terrain>, ResMut<Soil>, ResMut<City>, ResMut<Goal>),
     mut water: ResMut<Water>,
     mut source: ResMut<Source>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -2051,6 +2121,7 @@ fn switch_level(
     }
     *terrain = land;
     city.0 = plan;
+    *goal = Goal::new(loaded.goal);
     *soil = Soil::new(loaded.erosion);
 
     water.start = loaded.water.unwrap_or_else(|| vec![0.0; W * D]);
@@ -2440,9 +2511,11 @@ fn rain_on_map(depth: &mut [f32], source: &Source, frac: f32) {
 }
 
 /// The storm's strength `secs` into a level: the level's `start` share at first, easing up to
-/// 1.0 (the level's full rate) after `ramp` seconds.
+/// 1.0 (the level's full rate) after `ramp` seconds. If the storm `lasts` only so long, it then
+/// eases back down.
 fn storm_intensity(secs: f32, source: &Source) -> f32 {
-    source.start + (1.0 - source.start) * smoothstep(0.0, source.ramp, secs)
+    let passed = if source.lasts > 0.0 { smoothstep(source.lasts, source.lasts + STORM_EASE, secs) } else { 0.0 };
+    source.start + (1.0 - source.start) * smoothstep(0.0, source.ramp, secs) * (1.0 - passed)
 }
 
 /// R puts the water back as it was at the start, puts the land back as it was, and restarts the
@@ -2783,7 +2856,7 @@ mod tests {
     #[test]
     fn predict_wet_reaches_downhill_but_not_the_hills() {
         let t = builtin_level().heights;
-        let source = Source { x: channel_center(4).round() as usize, z: 4, radius: SOURCE_R, rate: SOURCE_RATE, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP };
+        let source = Source { x: channel_center(4).round() as usize, z: 4, radius: SOURCE_R, rate: SOURCE_RATE, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 };
         let wet = predict_wet(&t, &source, 4.0);
         assert!(wet[idx(source.x, source.z)], "the source itself is wet");
         assert!(!wet[idx(2, D / 2)], "the high bank at the map's side stays dry");
@@ -2792,7 +2865,7 @@ mod tests {
 
     #[test]
     fn map_rain_wets_every_cell_evenly_and_is_off_by_default() {
-        let mut source = Source { x: 50, z: 50, radius: 5, rate: 110.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP };
+        let mut source = Source { x: 50, z: 50, radius: 5, rate: 110.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 };
         let mut depth = vec![0.0; W * D];
         rain_on_map(&mut depth, &source, 1.0);
         assert!(depth.iter().all(|&d| d == 0.0), "no map_rain → no water");
@@ -2804,7 +2877,7 @@ mod tests {
 
     #[test]
     fn rain_patch_is_wider_and_pours_the_scaled_total() {
-        let source = Source { x: 50, z: 50, radius: 5, rate: 110.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP };
+        let source = Source { x: 50, z: 50, radius: 5, rate: 110.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 };
         let (r, rate) = rain_patch(&source);
         assert!(r > source.radius);
         let total = |radius: i32, rate: f32| ((2 * radius + 1) as f32).powi(2) * rate;
@@ -2891,6 +2964,9 @@ mod tests {
         assert_eq!(storm_intensity(0.0, &source), RAIN_START);
         assert_eq!(storm_intensity(RAIN_RAMP_SECS, &source), 1.0);
         assert_eq!(storm_intensity(RAIN_RAMP_SECS * 3.0, &source), 1.0, "stays at full strength");
+        let passing = Source { lasts: RAIN_RAMP_SECS * 2.0, ..Source::from_config(&builtin_level().source) };
+        assert!(storm_intensity(RAIN_RAMP_SECS * 2.0, &passing) > 0.99);
+        assert!((storm_intensity(RAIN_RAMP_SECS * 2.0 + STORM_EASE, &passing) - passing.start).abs() < 1e-5, "it passes");
         let mut prev = 0.0;
         for i in 0..=100 {
             let now = storm_intensity(i as f32 * RAIN_RAMP_SECS / 100.0, &source);
@@ -3130,7 +3206,7 @@ mod tests {
         scenery: Vec<SceneryKind>,
     ) {
         let heights = (0..W * D).map(|i| h(i % W, i / W)).collect();
-        let level = LoadedLevel { name: name.into(), heights, source, objects, scenery, erosion: level::DEFAULT_EROSION, water: None, city: None };
+        let level = LoadedLevel { name: name.into(), heights, source, objects, scenery, erosion: level::DEFAULT_EROSION, water: None, city: None, goal: None };
         level::write_template(path, &level, W, D).unwrap();
     }
 
@@ -3166,7 +3242,7 @@ mod tests {
             "levels/winding-river.yaml",
             "Winding River",
             &winding,
-            SourceConfig { x: fx(center(4.0)), z: fz(4.0), radius: 4, rate: 120.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+            SourceConfig { x: fx(center(4.0)), z: fz(4.0), radius: 4, rate: 120.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
             vec![
                 ObjectConfig { x: fx(center(0.20 * dmax)), z: 0.20, weight: 150.0 },
                 ObjectConfig { x: fx(center(0.45 * dmax)), z: 0.45, weight: 800.0 },
@@ -3205,7 +3281,7 @@ mod tests {
             "levels/river-delta.yaml",
             "River Delta",
             &delta,
-            SourceConfig { x: fx(main_c(4.0)), z: fz(4.0), radius: 5, rate: 140.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+            SourceConfig { x: fx(main_c(4.0)), z: fz(4.0), radius: 5, rate: 140.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
             vec![
                 ObjectConfig { x: fx(stem_end), z: split, weight: 2500.0 },
                 ObjectConfig { x: fx(branch_x(0, 0.75)), z: 0.75, weight: 150.0 },
@@ -3240,7 +3316,7 @@ mod tests {
             "levels/highland-lake.yaml",
             "Highland Lake",
             &lake,
-            SourceConfig { x: 0.5, z: fz(4.0), radius: 5, rate: 120.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+            SourceConfig { x: 0.5, z: fz(4.0), radius: 5, rate: 120.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
             vec![
                 ObjectConfig { x: 0.45, z: 0.32, weight: 150.0 },
                 ObjectConfig { x: 0.56, z: 0.40, weight: 300.0 },
@@ -3295,7 +3371,7 @@ mod tests {
             "levels/waterfall.yaml",
             "Waterfall",
             &waterfall,
-            SourceConfig { x: fx(upper_c(4.0)), z: fz(4.0), radius: 5, rate: 120.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+            SourceConfig { x: fx(upper_c(4.0)), z: fz(4.0), radius: 5, rate: 120.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
             vec![
                 ObjectConfig { x: fx(upper_c(0.20 * dmax)), z: 0.20, weight: 150.0 },
                 ObjectConfig { x: fx(upper_c(0.34 * dmax)), z: 0.34, weight: 300.0 },
@@ -3331,7 +3407,7 @@ mod tests {
             "levels/cascades.yaml",
             "Cascades",
             &cascades,
-            SourceConfig { x: fx(xs[0]), z: fz(4.0), radius: 5, rate: 120.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+            SourceConfig { x: fx(xs[0]), z: fz(4.0), radius: 5, rate: 120.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
             vec![
                 ObjectConfig { x: fx(xs[1]), z: 0.24, weight: 150.0 },
                 ObjectConfig { x: fx(xs[2]), z: 0.47, weight: 300.0 },
@@ -3438,7 +3514,7 @@ mod tests {
     /// water reaches in `secs` of storm on `terrain`.
     fn town_wet_share(terrain: &[f32], secs: f32) -> f32 {
         let dmax = (D - 1) as f32;
-        let source = Source { x: town_gully_x(6.0).round() as usize, z: 6, radius: 5, rate: TOWN_RATE, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP };
+        let source = Source { x: town_gully_x(6.0).round() as usize, z: 6, radius: 5, rate: TOWN_RATE, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 };
         let wet = predict_wet(terrain, &source, secs);
         let square = Vec2::new((W - 1) as f32 * 0.5, TOWN_Z * dmax);
         let terrace: Vec<usize> = (0..W * D)
@@ -3487,7 +3563,7 @@ mod tests {
             "levels/badlands.yaml",
             "Badlands",
             &badlands_height,
-            SourceConfig { x: fx(sx as f32), z: fz(sz as f32), radius: 5, rate: 130.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+            SourceConfig { x: fx(sx as f32), z: fz(sz as f32), radius: 5, rate: 130.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
             vec![
                 ObjectConfig { x: 0.30, z: 0.45, weight: 150.0 },
                 ObjectConfig { x: 0.62, z: 0.55, weight: 300.0 },
@@ -3500,7 +3576,7 @@ mod tests {
             "levels/town-in-peril.yaml",
             "Town in Peril",
             &town_height,
-            SourceConfig { x: fx(town_gully_x(6.0)), z: fz(6.0), radius: 5, rate: TOWN_RATE, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+            SourceConfig { x: fx(town_gully_x(6.0)), z: fz(6.0), radius: 5, rate: TOWN_RATE, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
             vec![ObjectConfig { x: fx(town_gully_x(0.2 * (D - 1) as f32)), z: 0.2, weight: 150.0 }],
             vec![SceneryKind::Trees, SceneryKind::City],
         );
@@ -3588,7 +3664,7 @@ mod tests {
             "levels/monsoon.yaml",
             "Monsoon",
             &monsoon_height,
-            SourceConfig { x: at(0.3), z: 0.3, radius: 5, rate: 0.0, map_rain: 0.6, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+            SourceConfig { x: at(0.3), z: 0.3, radius: 5, rate: 0.0, map_rain: 0.6, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
             vec![
                 ObjectConfig { x: at(0.22), z: 0.22, weight: 150.0 },
                 ObjectConfig { x: at(0.44), z: 0.44, weight: 300.0 },

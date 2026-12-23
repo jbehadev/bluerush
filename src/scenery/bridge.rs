@@ -151,6 +151,10 @@ fn deck_load(cells: &[usize], under: f32, ground: &[f32], depth: &[f32], current
     (load, push.normalize_or_zero())
 }
 
+/// Which bridge a section belongs to. It keeps this when it falls.
+#[derive(Component)]
+pub(super) struct Span(pub(super) usize);
+
 /// A standing section of deck.
 #[derive(Component)]
 pub(crate) struct Deck {
@@ -187,7 +191,7 @@ pub(super) struct Falling {
     cells: Vec<usize>, // where it will lie
 }
 
-pub(super) fn spawn_bridge(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f32], bridge: &Bridge) {
+pub(super) fn spawn_bridge(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f32], number: usize, bridge: &Bridge) {
     let concrete = &assets.walls[4];
     let piers: Vec<Entity> = (0..bridge.piers.len())
         .map(|k| {
@@ -218,7 +222,7 @@ pub(super) fn spawn_bridge(commands: &mut Commands, assets: &SceneryAssets, terr
         let root = Transform::from_translation(s.middle()).with_rotation(s.rotation());
         let left = k.checked_sub(1).map(|k| piers[k]);
         let deck = Deck { section: s.clone(), piers: [left, piers.get(k).copied()], health: 1.0 };
-        commands.spawn((Scenery, deck, root, Visibility::default())).with_children(|parts| {
+        commands.spawn((Scenery, Span(number), deck, root, Visibility::default())).with_children(|parts| {
             let mut slab = |material: &Handle<StandardMaterial>, at: Vec3, size: Vec3| {
                 parts.spawn((
                     Mesh3d(assets.cube.clone()),

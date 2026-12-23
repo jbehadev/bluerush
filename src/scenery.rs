@@ -45,6 +45,7 @@ pub(crate) use bridge::Deck;
 #[cfg(test)]
 pub(crate) use bridge::decks_of;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2, TAU};
 
 use crate::flood::{
@@ -753,12 +754,14 @@ pub struct SceneryPlugin;
 impl Plugin for SceneryPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ActiveScenery>()
+            .init_resource::<Tally>()
             .add_systems(Startup, setup_scenery_assets)
             .add_systems(
                 Update,
                 (
                     handle_scenery_buttons,
                     update_scenery_highlight,
+                    count_standing.after(RebuildScenery),
                     // `Terrain` + `Source` are inserted by flood's setup; wait for them.
                     rebuild_scenery.in_set(RebuildScenery).run_if(resource_exists::<Terrain>).run_if(resource_exists::<Source>),
                     (settle_scenery, wear_scenery, bridge::wear_decks, bridge::drop_decks, collapse_scenery, drift_debris)
@@ -768,6 +771,24 @@ impl Plugin for SceneryPlugin {
                 ),
             );
     }
+}
+
+/// A building. It keeps this as a heap of rubble, so they can all be counted.
+#[derive(Component)]
+struct Home;
+
+/// What the flood has left: (standing, all there were).
+#[derive(Resource, Default)]
+pub(crate) struct Tally {
+    pub(crate) homes: (usize, usize),
+    pub(crate) bridges: (usize, usize),
+}
+
+fn count_standing(mut tally: ResMut<Tally>, homes: Query<Has<Breakable>, With<Home>>, spans: Query<(&bridge::Span, Has<Deck>)>) {
+    let all: HashSet<usize> = spans.iter().map(|(s, _)| s.0).collect();
+    let broken: HashSet<usize> = spans.iter().filter(|(_, up)| !up).map(|(s, _)| s.0).collect();
+    tally.homes = (homes.iter().filter(|up| *up).count(), homes.iter().count());
+    tally.bridges = (all.len() - broken.len(), all.len());
 }
 
 /// A piece of scenery the water can break. It stands until the water's load
@@ -1018,12 +1039,12 @@ fn rebuild_scenery(
     for b in &plan.buildings {
         spawn_building(&mut commands, &assets, ground, b);
     }
-    for b in &plan.bridges {
+    for (n, b) in plan.bridges.iter().enumerate() {
         // Water left inside a new pier would burst out and knock it over.
         for c in b.all_pier_cells() {
             water.depth[c] = 0.0;
         }
-        bridge::spawn_bridge(&mut commands, &assets, ground, b);
+        bridge::spawn_bridge(&mut commands, &assets, ground, n, b);
     }
     if !plan.ruins.is_empty() {
         spawn_ruins(&mut commands, &assets, ground, &plan.ruins);
@@ -1085,6 +1106,7 @@ fn spawn_building(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f3
     let (top, eaves) = if b.flat { (assets.cube.clone(), 1.04) } else { (assets.pyramid.clone(), 1.1) };
     commands.spawn((
         Scenery,
+        Home,
         Breakable::new(
             BUILDING_STRENGTH * (s.x * s.z).sqrt() * (1.0 + FLOOR_STRENGTH * b.floors as f32),
             cells_near(b.pos, half.length() + CELL),

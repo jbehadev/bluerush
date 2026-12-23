@@ -160,7 +160,7 @@ enum Leg {
 }
 
 #[derive(Component, Clone, Debug)]
-struct Driving {
+pub(crate) struct Driving {
     leg: Leg,
     speed: f32,
     cruise: f32,
@@ -189,6 +189,10 @@ struct Adrift {
 
 #[derive(Component)]
 struct Car;
+
+/// How many cars the city started with.
+#[derive(Resource, Default)]
+pub(crate) struct Fleet(pub(crate) usize);
 
 /// Who is where: worked out from every car once a frame, then kept up to date
 /// as each one moves.
@@ -465,7 +469,9 @@ fn rebuild_cars(
     }
     let plan = city.0.as_ref().filter(|_| active.has(SceneryKind::City));
     let roads = plan.map(Roads::new).unwrap_or_default();
-    for d in park(&roads, plan.map_or(0, |p| p.cars)) {
+    let cars = park(&roads, plan.map_or(0, |p| p.cars));
+    commands.insert_resource(Fleet(cars.len()));
+    for d in cars {
         let roll = |salt: u32, n: usize| ((hash01(d.seed, 1, salt) * n as f32) as usize).min(n - 1);
         let shape = usize::from(roll(93, 4) == 0); // one in four is a van
         let paint = roll(94, assets.paints.len());
@@ -531,7 +537,7 @@ pub struct CarsPlugin;
 
 impl Plugin for CarsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_cars).add_systems(
+        app.init_resource::<Fleet>().add_systems(Startup, setup_cars).add_systems(
             Update,
             (
                 rebuild_cars.run_if(resource_exists::<Source>).run_if(resource_exists::<City>),

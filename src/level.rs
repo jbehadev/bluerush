@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::city::CityConfig;
+use crate::goal::GoalConfig;
 use crate::scenery::SceneryKind;
 
 type Gray16 = image::ImageBuffer<image::Luma<u16>, Vec<u16>>;
@@ -51,6 +52,9 @@ pub struct LevelConfig {
     /// A planned city: streets, bridges, towers and houses (see `city.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub city: Option<CityConfig>,
+    /// What it takes to win (see `goal.rs`). Leave it out to just play.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalConfig>,
 }
 
 /// Firm ground: a big flood scars it, but the level keeps its shape.
@@ -84,6 +88,10 @@ pub struct SourceConfig {
     /// Seconds the storm takes to build from a shower to the full rate.
     #[serde(default = "default_ramp")]
     pub ramp: f32,
+    /// Seconds after which the storm passes and the flow eases back to `start`.
+    /// Leave it out (0) for a storm that never ends.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lasts: f32,
 }
 
 pub const DEFAULT_START: f32 = 0.25;
@@ -120,6 +128,7 @@ pub struct LoadedLevel {
     pub scenery: Vec<SceneryKind>,
     pub erosion: f32,
     pub city: Option<CityConfig>,
+    pub goal: Option<GoalConfig>,
 }
 
 /// Load a level yaml + its heightmap PNG, resampling the image to `w × d`.
@@ -146,6 +155,7 @@ pub fn load(path: &str, w: usize, d: usize) -> Result<LoadedLevel, String> {
         scenery: config.scenery,
         erosion: config.erosion,
         city: config.city,
+        goal: config.goal,
     })
 }
 
@@ -214,6 +224,7 @@ pub fn write_template(path: &str, level: &LoadedLevel, w: usize, d: usize) -> Re
         scenery: level.scenery.clone(),
         erosion: level.erosion,
         city: level.city.clone(),
+        goal: level.goal,
     };
     let yaml = serde_yaml::to_string(&config).map_err(|e| format!("serialise level: {e}"))?;
     std::fs::write(yaml_path, yaml).map_err(|e| format!("write {path}: {e}"))?;
@@ -282,12 +293,12 @@ mod tests {
         let level = LoadedLevel {
             name: "Round Trip".into(),
             heights: heights.clone(),
-            source: SourceConfig { x: 0.5, z: 0.1, radius: 3, rate: 50.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP },
+            source: SourceConfig { x: 0.5, z: 0.1, radius: 3, rate: 50.0, map_rain: 0.0, start: crate::level::DEFAULT_START, ramp: crate::level::DEFAULT_RAMP, lasts: 0.0 },
             objects: vec![ObjectConfig { x: 0.25, z: 0.75, weight: 800.0 }],
             scenery: vec![SceneryKind::City, SceneryKind::Ruins],
             erosion: 0.6,
             water: Some((0..w * d).map(|i| (i / w) as f32 * 0.5).collect()),
-            city: None,
+            city: None, goal: None,
         };
         write_template(path.to_str().unwrap(), &level, w, d).unwrap();
         let loaded = load(path.to_str().unwrap(), w, d).unwrap();

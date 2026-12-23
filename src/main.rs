@@ -12,6 +12,7 @@ mod config;
 mod erosion;
 mod flood;
 mod fps;
+mod goal;
 mod level;
 mod rain;
 mod scenery;
@@ -38,6 +39,7 @@ fn main() {
         .add_plugins(ball::BallPlugin)
         .add_plugins(scenery::SceneryPlugin)
         .add_plugins(cars::CarsPlugin)
+        .add_plugins(goal::GoalPlugin)
         .add_plugins(rain::RainPlugin)
         .add_plugins(fps::FpsPlugin)
         .run();

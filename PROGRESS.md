@@ -951,8 +951,25 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
 - Tests: 108 (+5: traffic, turning back, broken bridges, drifting, the flood).
 - **Where we left off:** cars approved. Next is stage 4, winning and losing.
 
+### Session 44 (River City, stage 4 of 4: winning and losing)
+- **A headless game** — `headless()` in `flood.rs` builds a Bevy `App` with the real systems but no window
+  (`MinimalPlugins`), so a test can play a whole level: `app.update()` is one frame.
+- **Playing it found what guessing wouldn't** — levees along both banks saved *fewer* buildings than doing
+  nothing (130 against 174): water went round their open upstream ends and was held in. Turned inland to
+  meet the hills, they hold.
+- **Balance** — the storm now passes (`lasts: 115`), and you must save 85% until 3:15. In the tests, doing
+  nothing loses at about 142 s, and one rough 5000 kg levee on the left bank wins with 291 of 309 standing.
+- **`goal.rs`** — `Attempt` is Playing, Practice, Won or Lost. `judge` is a plain function, so its rules are
+  tested without a game. Stopping the storm or toggling scenery makes it Practice until R.
+- **`Has<T>` in a query** — tells whether an entity has a component without needing it: `Has<Breakable>` on
+  every `Home` counts standing and fallen buildings in one pass.
+- Tests: 113 (+5: two whole games, the rules, practice, the clock).
+- **Where we left off:** River City is finished: all four stages approved.
+
 ## What Comes Next
-- **River City** — ~~1. city~~, ~~2. bridges~~, ~~3. cars~~; 4. "City saved!" / "City lost".
+- **Town in Peril** — give it a `goal:` too, now that levels can have one.
+- **River City polish** — floating trees and cars bumping into each other and jamming against bridges.
+- ~~**River City**~~ Done (sessions 41–44).
 - **Erosion polish** — hard/soft patches within a level.
 - **Pump polish (next options)** — lift limit (less flow the higher it lifts); water in transit
   in the pipe (delay); click to toggle on/off / set rate; pumps in level yaml; outlet jet/splash;
@@ -961,8 +978,6 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
   (sparse ripple kicks); drifting cloud puffs; more rain levels.
 - ~~**Breakable walls**~~ Done (session 33). Possible polish: splash/debris when a piece goes,
   darker tint as health drops, R repairs walls.
-- **Town in Peril win/lose (next)** — count surviving town buildings; "Town saved!" if most
-  stand after N minutes of storm, "Town lost" otherwise. More puzzle levels on the same idea.
 - **Ship levels with releases** — `release.yml` packages only the binary, so releases fall back
   to the built-in valley; embed the level files or package `levels/`.
 - ~~**Scenery destruction**~~ Done (session 28). Possible polish: splash/dust puffs on collapse,
