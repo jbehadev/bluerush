@@ -74,6 +74,9 @@ impl Bedding {
     }
 }
 
+const SILT_LINGER: f32 = 0.9985; // share of the silt still in the water after a frame (half clears in ~8 s)
+const MUDDINESS: f32 = 20.0; // how brown a given share of silt turns the water
+
 /// Soil on the move.
 #[derive(Resource)]
 pub(crate) struct Soil {
@@ -81,19 +84,29 @@ pub(crate) struct Soil {
     pub(crate) carried: Vec<f32>,
     /// Total that has run off the front edge.
     pub(crate) washed_away: f32,
+    /// Fine silt that digging stirs up. Only for looks: it makes the water muddy
+    /// and hangs in it long after the soil itself has settled.
+    silt: Vec<f32>,
     /// How easily this level's ground washes away: 0 = never, 1 = loose soil.
     erodibility: f32,
 }
 
 impl Soil {
     pub(crate) fn new(erodibility: f32) -> Self {
-        Soil { carried: vec![0.0; W * D], washed_away: 0.0, erodibility }
+        Soil { carried: vec![0.0; W * D], washed_away: 0.0, silt: vec![0.0; W * D], erodibility }
     }
 
     /// Forget all the soil on the move (the water it was in is gone).
     pub(crate) fn clear(&mut self) {
         self.carried.fill(0.0);
+        self.silt.fill(0.0);
         self.washed_away = 0.0;
+    }
+
+    /// How muddy the water in cell `i` looks: 0 = clear, 1 = thick brown.
+    pub(crate) fn mud(&self, i: usize, depth: f32) -> f32 {
+        // The same silt clouds a shallow stream more than a deep lake.
+        1.0 - (-self.silt[i] / depth.max(1.0) * MUDDINESS).exp()
     }
 }
 
@@ -214,6 +227,7 @@ fn dig_and_settle(
             if take != 0.0 {
                 land.height[i] -= take;
                 soil.carried[i] += take;
+                soil.silt[i] += take.max(0.0);
                 moved = true;
             }
         }
@@ -226,40 +240,53 @@ fn is_rock(original: &[f32], i: usize) -> bool {
     [i - 1, i + 1, i - W, i + W].iter().any(|&j| original[i] - original[j] > ROCK)
 }
 
-/// Step 3: carried soil goes where the water goes. The share of a cell's water
-/// that left this frame takes the same share of its soil along.
+/// Step 3: soil and silt go where the water goes; silt also slowly clears.
 fn drift(soil: &mut Soil, depth: &[f32], flow: &[Vec2]) {
+    let (carried, drained) = flow_along(&soil.carried, depth, flow);
+    soil.carried = carried;
+    soil.washed_away += drained;
+    let (mut silt, _) = flow_along(&soil.silt, depth, flow);
+    for (s, d) in silt.iter_mut().zip(depth) {
+        *s = if *d <= DRY || *s < 1e-5 { 0.0 } else { *s * SILT_LINGER };
+    }
+    soil.silt = silt;
+}
+
+/// Move `load` (an amount per cell) along with the water. The share of a cell's
+/// water that left this frame takes the same share of its load along. Returns
+/// the moved load, and how much ran off the front edge.
+fn flow_along(load: &[f32], depth: &[f32], flow: &[Vec2]) -> (Vec<f32>, f32) {
     let mut next = vec![0.0; W * D];
+    let mut drained = 0.0;
     for z in 0..D {
         for x in 0..W {
             let i = idx(x, z);
-            let carried = soil.carried[i];
-            if carried <= 0.0 {
+            if load[i] <= 0.0 {
                 continue;
             }
             if z == D - 1 {
-                soil.washed_away += carried; // the drain
+                drained += load[i];
                 continue;
             }
             let (fx, fz) = (flow[i].x, flow[i].y);
             let out = fx.abs() + fz.abs();
             if out <= 0.0 {
-                next[i] += carried;
+                next[i] += load[i];
                 continue;
             }
             // Work out the share first: rounded, it's still at most 1, so a cell
-            // can never send off more soil than it has.
+            // can never send off more than it has.
             let share = out / (depth[i] + out);
-            let leaving = carried * share;
-            next[i] += carried - leaving;
-            // Water can't leave by the other three sides, so neither does soil.
+            let leaving = load[i] * share;
+            next[i] += load[i] - leaving;
+            // Water can't leave by the other three sides, so neither does its load.
             let to_x = if fx < 0.0 { x.saturating_sub(1) } else { (x + 1).min(W - 1) };
             let to_z = if fz < 0.0 { z.saturating_sub(1) } else { z + 1 };
             next[idx(to_x, z)] += leaving * fx.abs() / out;
             next[idx(x, to_z)] += leaving * fz.abs() / out;
         }
     }
-    soil.carried = next;
+    (next, drained)
 }
 
 /// Step 4: where a step between neighbours is steeper than loose soil can hold,
@@ -654,6 +681,26 @@ mod tests {
         let (load, way) = bedding.undermined(&ground);
         assert!(load > 1.0);
         assert!(way.distance(Vec2::X) < 1e-4, "leans {way}");
+    }
+
+    #[test]
+    fn silt_drifts_downstream_and_clears() {
+        let i = idx(W / 2, D / 2);
+        let mut soil = Soil::new(1.0);
+        soil.silt[i] = 1.0;
+        let (depth, flow) = (vec![2.0; W * D], vec![Vec2::new(0.0, 1.0); W * D]);
+        assert!(soil.mud(i, 2.0) > 0.5);
+        assert!(soil.mud(i, 40.0) < soil.mud(i, 2.0), "a deep lake clouds less");
+        for _ in 0..60 {
+            drift(&mut soil, &depth, &flow);
+        }
+        assert!(soil.mud(i, 2.0) < 0.01, "still muddy where it started");
+        assert!((10..40).any(|k| soil.mud(i + k * W, 2.0) > 0.1), "the mud didn't go downstream");
+        assert_eq!(soil.washed_away, 0.0, "silt isn't soil");
+        for _ in 0..6000 {
+            drift(&mut soil, &depth, &vec![Vec2::ZERO; W * D]);
+        }
+        assert!((0..W * D).all(|i| soil.mud(i, 2.0) < 0.01), "the water never cleared");
     }
 
     #[test]

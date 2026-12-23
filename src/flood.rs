@@ -334,6 +334,8 @@ struct WaterSettings {
     params: Vec4,
     /// x = foam width, y/z = foam speed range, w = foam clump size
     foam: Vec4,
+    /// Colour + opacity of thick muddy water.
+    mud_color: Vec4,
 }
 
 impl MaterialExtension for WaterExt {
@@ -1134,6 +1136,8 @@ fn setup(
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; W * D]);
     // UV_1 carries the waterfall amount (x, 0..1) and how much water is going over (y, 0..1).
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, vec![[0.0f32; 2]; W * D]);
+    // The vertex colour's red carries how muddy the water is (0..1).
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0f32, 0.0, 0.0, 1.0]; W * D]);
     mesh.insert_indices(Indices::U32(Vec::new()));
     let water_handle = meshes.add(mesh);
     commands.spawn((
@@ -1152,6 +1156,7 @@ fn setup(
                     deep_color: linear_vec4(Color::srgba(0.07, 0.30, 0.29, 0.95)),
                     params: Vec4::new(WATER_ABSORPTION, SHORE_FADE, RIPPLE_STRENGTH, RIPPLE_SIZE),
                     foam: Vec4::new(FOAM_WIDTH, FOAM_SPEED.0, FOAM_SPEED.1, FOAM_SIZE),
+                    mud_color: linear_vec4(Color::srgba(0.50, 0.39, 0.26, 0.97)),
                 },
             },
         })),
@@ -2624,6 +2629,7 @@ fn update_water_mesh(
     terrain: Res<Terrain>,
     obstacle: Res<Obstacle>,
     water: Res<Water>,
+    soil: Res<Soil>,
     handle: Res<WaterMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
@@ -2650,6 +2656,8 @@ fn update_water_mesh(
     // waterfall the vertex is.
     let mut currents = vec![[0.0f32; 2]; W * D];
     let mut falls = vec![[0.0f32; 2]; W * D];
+    // The vertex "colour" isn't one: red carries how muddy the water is.
+    let mut mud = vec![[0.0f32, 0.0, 0.0, 1.0]; W * D];
     for z in 0..D {
         for x in 0..W {
             let i = idx(x, z);
@@ -2672,6 +2680,7 @@ fn update_water_mesh(
             // should be wispy, not a solid white wall.
             let volume = smoothstep(WET, FALL_FULL_DEPTH, up_depth);
             falls[i] = [fall, volume];
+            mud[i][0] = soil.mud(i, d[i]);
             // A waterfall's surface lies almost on the cliff face (the film is thin),
             // so push it off the rock — downstream, the way water leaves a lip. (The
             // current is much smoother than the surface normal, which flips back
@@ -2703,6 +2712,7 @@ fn update_water_mesh(
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, currents);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, falls);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, mud);
     mesh.insert_indices(Indices::U32(indices));
 }
 
