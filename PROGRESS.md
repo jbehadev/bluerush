@@ -874,9 +874,17 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
   catches the mouse ray and the aim creeps toward the camera.
 - Tests: 86 (+3: heap slumps to a stable slope, map border untouched, dirt washes off firm ground).
 
+### Session 38 (Undermining)
+- **`erosion::Bedding`** — walls, buildings, trees and ruins remember the soil heights in and around
+  their footprint. Once over a quarter of it has dropped more than `FOUNDATION`, they wear with the
+  existing `wear` code (whichever is worse: that or the water's push) and lean toward the hole.
+- **`PIER_SCOUR`** — water digs harder right beside an obstacle, like at a bridge pier. The first
+  in-game run showed why it's needed: without it a wall by the breach never lost its footing.
+- **Where it matters** — on banks, dams and levees. Downstream of a breach the flood mostly *drops* soil.
+- Tests: 88 (+2: a hole on one side undermines toward it; the breach undermines a wall beside it,
+  but not before the spill or with erosion off).
+
 ## What Comes Next
-- **Undermining (next)** — buildings and walls collapse when the soil beside them washes away
-  (reuse `wear`); would suit Town in Peril.
 - **Erosion polish** — muddy water where `Soil::carried` is high; hard/soft patches within a level.
 - **Pump polish (next options)** — lift limit (less flow the higher it lifts); water in transit
   in the pipe (delay); click to toggle on/off / set rate; pumps in level yaml; outlet jet/splash;

@@ -26,6 +26,8 @@
 //!     (`water_load`: drag from the current, plus water piled up on one side).
 //!     While that beats the piece's strength it loses health (`wear`) and
 //!     leans downstream.
+//!   * Soil washed away around a piece (its `Bedding`) wears it down the same
+//!     way, and it leans toward the hole.
 //!   * At zero health it starts `Collapsing`: trees and columns topple with the
 //!     current, buildings crumble into a low rubble mound and shed chunks.
 //!   * Fallen trees and chunks become `Debris` and float off on the current.
@@ -41,6 +43,7 @@ use crate::flood::{
     cell_of, cell_to_world, idx, predict_wet, smoothstep, Blocker, Paused, Source, Water, BTN_OFF, CELL, D, DT,
     POUR_ON, W, WET,
 };
+use crate::erosion::Bedding;
 use crate::terrain::{ground_at, height_fraction, terrain_normal, Terrain, GROUND_SAND_LINE};
 
 // ---------------------------------------------------------------------------
@@ -699,6 +702,7 @@ struct Breakable {
     strength: f32,
     health: f32,       // 1 = sound, 0 = gives way
     cells: Vec<usize>, // where it feels the water: its footprint and a ring around it
+    bedding: Bedding,  // the soil there that holds it up
     rest: Transform,   // its undamaged pose
     pivot: Vec3,       // the ground point it leans and falls about
     push: Vec2,        // which way (unit, world x/z) the water last pushed it
@@ -706,10 +710,11 @@ struct Breakable {
 }
 
 impl Breakable {
-    fn new(strength: f32, cells: Vec<usize>, rest: Transform, pivot: Vec3, fate: Fate) -> Self {
+    fn new(strength: f32, cells: Vec<usize>, terrain: &[f32], rest: Transform, pivot: Vec3, fate: Fate) -> Self {
         // Until the water says otherwise, things fall downstream (toward the
         // front edge, where the water drains).
-        Breakable { strength, health: 1.0, cells, rest, pivot, push: Vec2::Y, fate }
+        let bedding = Bedding::new(&cells, terrain);
+        Breakable { strength, health: 1.0, cells, bedding, rest, pivot, push: Vec2::Y, fate }
     }
 }
 
@@ -888,6 +893,7 @@ fn spawn_tree(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f32], 
     let breakable = Breakable::new(
         TREE_STRENGTH * spot.scale,
         cells_near(spot.pos, CELL),
+        terrain,
         root,
         root.translation,
         Fate::Topple { floats: true },
@@ -924,6 +930,7 @@ fn spawn_building(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f3
         Breakable::new(
             BUILDING_STRENGTH * (s.x * s.z).sqrt(),
             cells_near(b.pos, half.length() + CELL),
+            terrain,
             root,
             root.translation,
             Fate::Crumble { size: s, wall: b.wall, roof: b.roof_tint },
@@ -963,6 +970,7 @@ fn spawn_ruins(commands: &mut Commands, assets: &SceneryAssets, terrain: &[f32],
         piece.insert(Breakable::new(
             strength,
             cells_near(at, half.length() + CELL),
+            terrain,
             rest,
             pivot,
             Fate::Topple { floats: false },
@@ -1006,7 +1014,7 @@ fn settle_scenery(
     }
 }
 
-/// Let the water push on every standing piece. Overloaded pieces lose health
+/// Let the water push on every standing piece, and wash out the soil it stands on. Overloaded pieces lose health
 /// and lean downstream; at zero they give way and start `Collapsing`.
 fn wear_scenery(
     mut commands: Commands,
@@ -1017,13 +1025,17 @@ fn wear_scenery(
 ) {
     for (entity, mut b, mut tf) in &mut q {
         let (load, push) = water_load(&b.cells, &terrain.height, &water.depth, |c| water.current(c));
-        if load <= b.strength {
+        // Whichever is worse: the water's push, or the soil washed out from under it.
+        let (hollow, toward_hole) = b.bedding.undermined(&terrain.height);
+        let pushed = load / b.strength;
+        let (overload, push) = if hollow > pushed { (hollow, toward_hole) } else { (pushed, push) };
+        if overload <= 1.0 {
             continue; // holding — and Bevy's change detection never sees a write
         }
         if push != Vec2::ZERO {
             b.push = push;
         }
-        b.health = wear(b.health, load, b.strength, DT);
+        b.health = wear(b.health, overload, 1.0, DT);
         if b.health > 0.0 {
             *tf = tipped(&b.rest, b.pivot, b.push, (1.0 - b.health) * LEAN);
             continue;
@@ -1446,7 +1458,7 @@ mod tests {
             .world_mut()
             .spawn((
                 Footing::new(cells.clone(), &vec![20.0; W * D]),
-                Breakable::new(1.0, cells.clone(), rest, rest.translation, fate),
+                Breakable::new(1.0, cells.clone(), &vec![20.0; W * D], rest, rest.translation, fate),
                 Blocker { cells: cells.clone(), top: 30.0 },
                 rest,
             ))

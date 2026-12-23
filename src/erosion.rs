@@ -41,6 +41,39 @@ const SLUMP: f32 = 0.2; // share of the excess that slides each frame
 pub(crate) const DIRT_RATE: f32 = 40.0;
 const DIRT_R: f32 = 4.0; // radius (cells) the dirt lands in, thinning to nothing at the edge
 
+const PIER_SCOUR: f32 = 3.0; // water squeezing past a wall or building digs this much harder at its foot
+const FOUNDATION: f32 = 3.0; // soil has to drop this far beside something before it stops holding it up
+const HOLDS_WITHOUT: f32 = 0.25; // share of the soil around it a thing can lose before it starts to go
+
+/// The soil in and around something's footprint, as it was when it was put
+/// there. Lose enough of it and the thing is undermined.
+pub(crate) struct Bedding(Vec<(usize, f32)>);
+
+impl Bedding {
+    pub(crate) fn new(cells: &[usize], ground: &[f32]) -> Self {
+        Bedding(cells.iter().map(|&c| (c, ground[c])).collect())
+    }
+
+    /// How overloaded the remaining soil is (above 1: giving way), and which
+    /// way (unit, world x/z) the hole lies — that's the way things lean.
+    pub(crate) fn undermined(&self, ground: &[f32]) -> (f32, Vec2) {
+        let at = |c: usize| Vec2::new((c % W) as f32, (c / W) as f32);
+        let (mut gone, mut hole, mut middle) = (0.0, Vec2::ZERO, Vec2::ZERO);
+        for &(c, before) in &self.0 {
+            middle += at(c);
+            if before - ground[c] > FOUNDATION {
+                gone += 1.0;
+                hole += at(c);
+            }
+        }
+        if gone == 0.0 {
+            return (0.0, Vec2::ZERO);
+        }
+        let n = self.0.len() as f32;
+        (gone / n / HOLDS_WITHOUT, (hole / gone - middle / n).normalize_or_zero())
+    }
+}
+
 /// Soil on the move.
 #[derive(Resource)]
 pub(crate) struct Soil {
@@ -160,7 +193,10 @@ fn dig_and_settle(
             } else {
                 (soil.erodibility, f32::INFINITY)
             };
-            let capacity = CARRY * erodibility * (power(i) - POWER_MIN / erodibility).max(0.0);
+            // Beside something standing in the current the water speeds up and swirls.
+            let beside = obstacle[i] <= 0.0 && [i - 1, i + 1, i - W, i + W].iter().any(|&j| obstacle[j] > 0.0);
+            let power = if beside { power(i) * PIER_SCOUR } else { power(i) };
+            let capacity = CARRY * erodibility * (power - POWER_MIN / erodibility).max(0.0);
             // Positive: ground → water. Negative: water → ground.
             let mut take = 0.0;
             if capacity > carried {
@@ -323,6 +359,8 @@ mod tests {
         flow: Vec<Vec2>,
         source: Source,
         frame: usize,
+        /// Things standing on the ground (height per cell), as in the game.
+        built: Vec<f32>,
     }
 
     impl Sim {
@@ -336,6 +374,7 @@ mod tests {
                 flow: vec![Vec2::ZERO; W * D],
                 source: Source::from_config(&l.source),
                 frame: 0,
+                built: vec![0.0; W * D],
             }
         }
 
@@ -345,8 +384,9 @@ mod tests {
 
         fn step(&mut self) {
             let secs = self.secs();
-            storm_frame(&mut self.depth, &self.land.height, &self.source, secs, &mut self.flow);
-            erode(&mut self.land, &mut self.soil, &self.depth, &self.flow, &vec![0.0; W * D]);
+            let floor: Vec<f32> = self.land.height.iter().zip(&self.built).map(|(g, b)| g + b).collect();
+            storm_frame(&mut self.depth, &floor, &self.source, secs, &mut self.flow);
+            erode(&mut self.land, &mut self.soil, &self.depth, &self.flow, &self.built);
             self.frame += 1;
         }
 
@@ -447,6 +487,35 @@ mod tests {
         assert!(spilling(&s));
         assert_eq!(s.land.height, s.land.original);
         assert!(lake(&s) > notch(&s.land.height));
+    }
+
+    /// A wall runs along the dam's slope next to where it breaches. How badly is
+    /// the worst stretch of it undermined, `secs` in?
+    fn wall_by_the_breach(erosion: f32, secs: f32) -> f32 {
+        let mut s = Sim::load("earth-dam", Some(erosion));
+        let mut beds = Vec::new();
+        for z in (92..108).step_by(2) {
+            for (x, z) in (154..157).flat_map(|x| [(x, z), (x, z + 1)]) {
+                s.built[idx(x, z)] = 15.0;
+            }
+            let cells: Vec<usize> = (152..159).flat_map(|x| (z - 1..z + 3).map(move |z| idx(x, z))).collect();
+            beds.push(Bedding::new(&cells, &s.land.height));
+        }
+        while s.secs() < secs {
+            s.step();
+        }
+        let loads: Vec<f32> = beds.iter().map(|b| b.undermined(&s.land.height).0).collect();
+        println!("wall by the breach, erosion {erosion}, {secs}s: {loads:.1?}");
+        loads.into_iter().fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn the_breach_undermines_a_wall_beside_it() {
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(wall_by_the_breach(1.0, 100.0) > 1.0, "the wall kept its footing"));
+            scope.spawn(|| assert_eq!(wall_by_the_breach(0.0, 100.0), 0.0));
+            scope.spawn(|| assert_eq!(wall_by_the_breach(1.0, 50.0), 0.0, "undermined before the dam even spilled"));
+        });
     }
 
     // --- Other levels keep their shape --------------------------------------
@@ -564,6 +633,27 @@ mod tests {
         }
         assert!(land.height[i] - land.original[i] < 0.05, "dirt left: {}", land.height[i] - land.original[i]);
         assert!(land.height.iter().zip(&land.original).all(|(h, o)| h >= o), "firm ground was dug");
+    }
+
+    #[test]
+    fn a_hole_beside_something_undermines_it_toward_the_hole() {
+        let mut ground = vec![50.0; W * D];
+        let cells: Vec<usize> = (0..25).map(|k| idx(100 + k % 5, 100 + k / 5)).collect();
+        let bedding = Bedding::new(&cells, &ground);
+        assert_eq!(bedding.undermined(&ground), (0.0, Vec2::ZERO));
+        // Shallow scour all round it, or soil heaped against it, does no harm.
+        cells.iter().for_each(|&c| ground[c] = 50.0 - FOUNDATION * 0.9);
+        assert_eq!(bedding.undermined(&ground).0, 0.0);
+        cells.iter().for_each(|&c| ground[c] = 70.0);
+        assert_eq!(bedding.undermined(&ground).0, 0.0);
+        // A deep cut along its +x side: one column holds, two don't.
+        cells.iter().for_each(|&c| ground[c] = 50.0);
+        (100..105).for_each(|z| ground[idx(104, z)] = 40.0);
+        assert!(bedding.undermined(&ground).0 < 1.0);
+        (100..105).for_each(|z| ground[idx(103, z)] = 40.0);
+        let (load, way) = bedding.undermined(&ground);
+        assert!(load > 1.0);
+        assert!(way.distance(Vec2::X) < 1e-4, "leans {way}");
     }
 
     #[test]
