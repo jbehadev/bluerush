@@ -923,9 +923,21 @@ Learned: adding an enum variant makes the compiler flag every non-exhaustive `ma
 - Tests: 99 (+6: the river rising, bending streets, connected streets, gravel, streets clear of the river, lots).
 - **Where we left off:** stage 1 playtested and approved. Next is stage 2, the bridges.
 
+### Session 42 (River City, stage 2 of 4: bridges)
+- **Child modules** — `src/scenery/bridge.rs` is `mod bridge;` inside `scenery.rs`. A child can use its
+  parent's private items (`use super::*`), so nothing had to be made public for it.
+- **`bridge.rs`** — piers are ordinary `Breakable` + `Blocker` scenery. Decks have their own rule
+  (`deck_load`): nothing until the water reaches the underside, then lift + drag. Each deck keeps the
+  `Entity` ids of its piers and falls when one of them loses its `Breakable`.
+- **Water inside a new pier bursts out** with ~100× the normal load, so its cells are emptied when it's
+  built, and River City's starting water was settled with the piers in place.
+- **Measure, then tune** — the test prints the load on every pier and deck through the storm; the
+  strengths were picked from that. Undefended, the bridges go at about 93 s (deck) and 103 s (pier).
+- Tests: 103 (+4: calm and flood, piers in the river, deck load, a deck falls with its pier).
+- **Where we left off:** bridges approved. Next is stage 3, the cars.
+
 ## What Comes Next
-- **River City** — 2. bridges (piers block water; fail when the deck is hit or the piers wash
-  out); 3. cars that drive, stop at floods and float off; 4. "City saved!" / "City lost".
+- **River City** — ~~1. city~~, ~~2. bridges~~; 3. cars that drive, stop at floods and float off; 4. "City saved!" / "City lost".
 - **Erosion polish** — hard/soft patches within a level.
 - **Pump polish (next options)** — lift limit (less flow the higher it lifts); water in transit
   in the pipe (delay); click to toggle on/off / set rate; pumps in level yaml; outlet jet/splash;

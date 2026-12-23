@@ -95,8 +95,11 @@ Streets follow the river's bends, and the town's edge is ragged: `x` and `z` are
 the most it may cover, not a box it fills. A street is only built where the
 ground is gentle enough and it can be reached from downtown, and a few are left
 out on purpose. Ground that lies between banks and joins up
-with the source is drawn as a gravel riverbed. The bridges themselves aren't
-built yet: for now the `bridges` rows only let the city carry on across the river.
+with the source is drawn as a gravel riverbed.
+
+Each `bridges` row gets a bridge. Its piers stand in the river and block some of
+the flow. The deck hangs clear until the water rises to it; then the current
+wears it out, and a section also falls if a pier under it is swept away.
 Streets are painted on the land, so they wash away with it.
 
 **Erosion.** Fast, shallow water digs up the ground, carries the soil along and
@@ -172,7 +175,7 @@ cargo test generate_extra_levels -- --ignored
 cargo test generate_cliff_levels -- --ignored
 cargo test generate_rough_levels -- --ignored
 cargo test generate_monsoon_level -- --ignored
-cargo test generate_river_city_level -- --ignored
+cargo test generate_river_city_level -- --ignored   # ~20 s: it lets the river settle
 ```
 
 Hand-edits to the PNGs survive until you re-run these — the generators are

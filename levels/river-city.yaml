@@ -2,7 +2,7 @@ name: River City
 heightmap: river-city.png
 height_scale: 196.3625
 water: river-city-water.png
-water_scale: 24.6268
+water_scale: 24.704897
 source:
   x: 0.56683844
   z: 0.040133778
