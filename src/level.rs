@@ -37,6 +37,16 @@ pub struct LevelConfig {
     /// Leave it out for just trees; `[]` for bare land. Toggleable in-game.
     #[serde(default = "default_scenery")]
     pub scenery: Vec<SceneryKind>,
+    /// How easily water wears the ground away: 0 = never, 1 = loose soil.
+    #[serde(default = "default_erosion")]
+    pub erosion: f32,
+}
+
+/// Firm ground: a big flood scars it, but the level keeps its shape.
+pub const DEFAULT_EROSION: f32 = 0.15;
+
+fn default_erosion() -> f32 {
+    DEFAULT_EROSION
 }
 
 fn default_scenery() -> Vec<SceneryKind> {
@@ -78,6 +88,7 @@ pub struct LoadedLevel {
     pub source: SourceConfig,
     pub objects: Vec<ObjectConfig>,
     pub scenery: Vec<SceneryKind>,
+    pub erosion: f32,
 }
 
 /// Load a level yaml + its heightmap PNG, resampling the image to `w × d`.
@@ -97,6 +108,7 @@ pub fn load(path: &str, w: usize, d: usize) -> Result<LoadedLevel, String> {
         source: config.source,
         objects: config.objects,
         scenery: config.scenery,
+        erosion: config.erosion,
     })
 }
 
@@ -155,6 +167,7 @@ pub fn write_template(path: &str, level: &LoadedLevel, w: usize, d: usize) -> Re
         source: level.source,
         objects: level.objects.clone(),
         scenery: level.scenery.clone(),
+        erosion: level.erosion,
     };
     let yaml = serde_yaml::to_string(&config).map_err(|e| format!("serialise level: {e}"))?;
     std::fs::write(yaml_path, yaml).map_err(|e| format!("write {path}: {e}"))?;
@@ -186,6 +199,7 @@ mod tests {
         let yaml = "name: Old\nheightmap: old.png\nheight_scale: 10.0\nsource: {x: 0.5, z: 0.1, radius: 3, rate: 50.0}\n";
         let config: LevelConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(config.scenery, vec![SceneryKind::Trees]);
+        assert_eq!(config.erosion, DEFAULT_EROSION); // …and firm ground
     }
 
     /// Older level yamls have no `map_rain:` — rain only under the cloud.
@@ -224,10 +238,12 @@ mod tests {
             source: SourceConfig { x: 0.5, z: 0.1, radius: 3, rate: 50.0, map_rain: 0.0 },
             objects: vec![ObjectConfig { x: 0.25, z: 0.75, weight: 800.0 }],
             scenery: vec![SceneryKind::City, SceneryKind::Ruins],
+            erosion: 0.6,
         };
         write_template(path.to_str().unwrap(), &level, w, d).unwrap();
         let loaded = load(path.to_str().unwrap(), w, d).unwrap();
         assert_eq!(loaded.name, "Round Trip");
+        assert_eq!(loaded.erosion, 0.6);
         assert_eq!(loaded.objects.len(), 1);
         assert_eq!(loaded.scenery, vec![SceneryKind::City, SceneryKind::Ruins]);
         assert!((loaded.source.rate - 50.0).abs() < 0.01);

@@ -1,0 +1,531 @@
+//! Erosion — running water wears the land away and drops it somewhere else.
+//!
+//! Each frame, after the water has moved, `erode`:
+//!   1. Works out how hard the water is working on the ground in every cell:
+//!      its *stream power*, the current × how steeply its surface falls. A still
+//!      lake scores 0 however deep it is; so does a gentle river, nearly.
+//!      Water pouring down the face of a dam scores high.
+//!   2. Water can carry soil in proportion to its power. With less than that
+//!      aboard it picks up more; with too much (it slowed down) it drops some.
+//!   3. The carried soil moves along with the water.
+//!   4. Banks left too steep slump, so channels widen instead of becoming slots.
+//!
+//! How easily the ground gives way is up to the level (`erosion:` in its yaml), and
+//! bare rock — ground the level made steep, drawn grey — doesn't wear at all.
+//!
+//! Soil is never made or lost: what leaves the ground is `carried` until it
+//! settles again or runs off the front edge (`washed_away`).
+
+use bevy::prelude::*;
+
+use crate::flood::{idx, Obstacle, Paused, Water, CELL, D, W};
+use crate::terrain::Terrain;
+
+const POWER_MIN: f32 = 0.03; // stream power loose soil shrugs off (harder ground: more, in proportion)
+const POWER_MAX: f32 = 3.0; // more power than this digs no faster (tames spikes)
+const SCOUR_DEPTH: f32 = 7.0; // water deeper than this has less and less grip on the ground
+const CARRY: f32 = 3.0; // soil (height) a cell's water can carry per unit of power above POWER_MIN
+const PICKUP: f32 = 0.1; // share of its spare capacity the water fills each frame
+const SETTLE: f32 = 0.05; // share of its excess load the water drops each frame
+const MAX_BITE: f32 = 0.2; // most a cell digs per frame, as a share of its height above its lowest neighbour
+const DRY: f32 = 0.01; // shallower than this can't carry anything
+const TALUS: f32 = CELL * 1.1; // steepest step between neighbouring cells loose soil holds
+const ROCK: f32 = CELL * 1.33; // ground the level made at least this steep (per cell) is rock (cf. GROUND_ROCK_SLOPE)
+const SLUMP: f32 = 0.2; // share of the excess that slides each frame
+
+/// Soil on the move.
+#[derive(Resource)]
+pub(crate) struct Soil {
+    /// Soil in each cell's water, as the height of ground it would make.
+    pub(crate) carried: Vec<f32>,
+    /// Total that has run off the front edge.
+    pub(crate) washed_away: f32,
+    /// How easily this level's ground washes away: 0 = never, 1 = loose soil.
+    erodibility: f32,
+}
+
+impl Soil {
+    pub(crate) fn new(erodibility: f32) -> Self {
+        Soil { carried: vec![0.0; W * D], washed_away: 0.0, erodibility }
+    }
+
+    /// Forget all the soil on the move (the water it was in is gone).
+    pub(crate) fn clear(&mut self) {
+        self.carried.fill(0.0);
+        self.washed_away = 0.0;
+    }
+}
+
+pub(crate) fn step_erosion(
+    paused: Res<Paused>,
+    water: Res<Water>,
+    obstacle: Res<Obstacle>,
+    mut terrain: ResMut<Terrain>,
+    mut soil: ResMut<Soil>,
+) {
+    if paused.0 {
+        return;
+    }
+    // Only report `Terrain` as changed when some ground really moved, so the
+    // mesh and everything standing on it are left alone on a quiet map.
+    let land = terrain.bypass_change_detection();
+    if erode(land, &mut soil, &water.depth, &water.flow, &obstacle.0) {
+        terrain.set_changed();
+    }
+}
+
+/// One frame of erosion. Ground under an `obstacle` (a wall, block or building)
+/// is shielded from the current. The outermost cells never change, so the map
+/// always meets the land around it. Returns whether any ground moved.
+fn erode(land: &mut Terrain, soil: &mut Soil, depth: &[f32], flow: &[Vec2], obstacle: &[f32]) -> bool {
+    if soil.erodibility <= 0.0 {
+        return false;
+    }
+    let dug = dig_and_settle(land, soil, depth, flow, obstacle);
+    drift(soil, depth, flow);
+    let slid = slump(land);
+    dug || slid
+}
+
+/// Steps 1 and 2: trade soil between the ground and the water above it.
+fn dig_and_settle(
+    land: &mut Terrain,
+    soil: &mut Soil,
+    depth: &[f32],
+    flow: &[Vec2],
+    obstacle: &[f32],
+) -> bool {
+    let erodibility = soil.erodibility;
+    let old = land.height.clone(); // every cell sees the ground as the frame began
+    let surface = |i: usize| old[i] + obstacle[i] + depth[i];
+    // Stream power per cell, then averaged with its neighbours. A furrow one
+    // cell wide draws more water, which digs it deeper, which draws more… Spreading
+    // the effort stops the flood combing the ground into parallel grooves.
+    let mut raw = vec![0.0f32; W * D];
+    for z in 1..D - 1 {
+        for x in 1..W - 1 {
+            let i = idx(x, z);
+            if depth[i] <= DRY {
+                continue;
+            }
+            let fall = Vec2::new(surface(i + 1) - surface(i - 1), surface(i + W) - surface(i - W));
+            let slope = (fall.length() / (2.0 * CELL)).min(1.0);
+            // Deep water slides over its bed; it's shallow, fast water that scours.
+            let grip = (SCOUR_DEPTH / depth[i]).min(1.0);
+            raw[i] = (flow[i].length() * slope * grip).min(POWER_MAX);
+        }
+    }
+    let power = |i: usize| {
+        let row = |j: usize| raw[j - 1] + raw[j] + raw[j + 1];
+        (row(i - W) + row(i) + row(i + W)) / 9.0
+    };
+    let mut moved = false;
+    for z in 1..D - 1 {
+        for x in 1..W - 1 {
+            let i = idx(x, z);
+            let carried = soil.carried[i];
+            if depth[i] <= DRY {
+                // The water has gone: whatever it held stays here.
+                if carried > 0.0 {
+                    land.height[i] += carried;
+                    soil.carried[i] = 0.0;
+                    moved = true;
+                }
+                continue;
+            }
+            let capacity = CARRY * erodibility * (power(i) - POWER_MIN / erodibility).max(0.0);
+            // Positive: ground → water. Negative: water → ground.
+            let mut take = 0.0;
+            if capacity > carried {
+                if obstacle[i] <= 0.0 && !is_rock(&land.original, i) {
+                    // Never dig below the lowest neighbour: water can't scour a
+                    // pit it couldn't then run out of. A cut works its way
+                    // back upstream from the low end, like a real gully.
+                    let lowest = old[i - 1].min(old[i + 1]).min(old[i - W]).min(old[i + W]);
+                    take = ((capacity - carried) * PICKUP).min((old[i] - lowest).max(0.0) * MAX_BITE);
+                }
+            } else {
+                // Drop some, but never pile soil above the water it settles out of.
+                take = -((carried - capacity) * SETTLE).min(depth[i] * 0.5);
+            }
+            if take != 0.0 {
+                land.height[i] -= take;
+                soil.carried[i] += take;
+                moved = true;
+            }
+        }
+    }
+    moved
+}
+
+/// Did the level make cell `i` part of a cliff (its lip or face)? `i` must not be an edge cell.
+fn is_rock(original: &[f32], i: usize) -> bool {
+    [i - 1, i + 1, i - W, i + W].iter().any(|&j| original[i] - original[j] > ROCK)
+}
+
+/// Step 3: carried soil goes where the water goes. The share of a cell's water
+/// that left this frame takes the same share of its soil along.
+fn drift(soil: &mut Soil, depth: &[f32], flow: &[Vec2]) {
+    let mut next = vec![0.0; W * D];
+    for z in 0..D {
+        for x in 0..W {
+            let i = idx(x, z);
+            let carried = soil.carried[i];
+            if carried <= 0.0 {
+                continue;
+            }
+            if z == D - 1 {
+                soil.washed_away += carried; // the drain
+                continue;
+            }
+            let (fx, fz) = (flow[i].x, flow[i].y);
+            let out = fx.abs() + fz.abs();
+            if out <= 0.0 {
+                next[i] += carried;
+                continue;
+            }
+            // Work out the share first: rounded, it's still at most 1, so a cell
+            // can never send off more soil than it has.
+            let share = out / (depth[i] + out);
+            let leaving = carried * share;
+            next[i] += carried - leaving;
+            // Water can't leave by the other three sides, so neither does soil.
+            let to_x = if fx < 0.0 { x.saturating_sub(1) } else { (x + 1).min(W - 1) };
+            let to_z = if fz < 0.0 { z.saturating_sub(1) } else { z + 1 };
+            next[idx(to_x, z)] += leaving * fx.abs() / out;
+            next[idx(x, to_z)] += leaving * fz.abs() / out;
+        }
+    }
+    soil.carried = next;
+}
+
+/// Step 4: where a step between neighbours is steeper than loose soil can hold,
+/// some of the excess slides down. Slopes the level started with are left alone
+/// (a cliff is rock): only steepness that erosion added slides.
+fn slump(land: &mut Terrain) -> bool {
+    let mut moved = false;
+    for z in 1..D - 1 {
+        for x in 1..W - 1 {
+            let i = idx(x, z);
+            for (j, inside) in [(i + 1, x + 1 < W - 1), (i + W, z + 1 < D - 1)] {
+                if !inside {
+                    continue;
+                }
+                let step = land.height[i] - land.height[j];
+                if step.abs() <= TALUS {
+                    continue;
+                }
+                let holds = TALUS.max((land.original[i] - land.original[j]).abs());
+                let slide = (step.abs() - holds) * 0.5 * SLUMP;
+                if slide > 1e-4 {
+                    land.height[i] -= slide * step.signum();
+                    land.height[j] += slide * step.signum();
+                    moved = true;
+                }
+            }
+        }
+    }
+    moved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flood::{edge_rim, smoothstep, storm_frame, Source, DT};
+    use crate::level::{self, LoadedLevel, ObjectConfig, SourceConfig};
+    use crate::scenery::SceneryKind;
+
+    // --- Earth Dam level ----------------------------------------------------
+
+    const DAM_Z: f32 = 95.0; // cell row of the dam's crest
+    const DAM_HEIGHT: f32 = 22.0; // crest above the valley floor
+    const MID: f32 = (W - 1) as f32 * 0.5;
+
+    /// Height of the valley floor along its centre line, without the dam. It
+    /// slopes down to the dam (a short, wedge-shaped lake that a small stream
+    /// fills in about a minute), falls away below it so the flood can run instead of
+    /// backing up, levels out on a shelf — the only flat ground in the valley,
+    /// so that's where the town goes — then falls on to the drain.
+    fn valley_floor(z: f32) -> f32 {
+        let fall = |from: f32, to: f32, drop: f32| drop * ((z - from) / (to - from)).clamp(0.0, 1.0);
+        85.0 + 0.35 * (DAM_Z - z).max(0.0)
+            - fall(DAM_Z + 10.0, 160.0, 20.0)
+            - fall(160.0, 200.0, 1.0)
+            - fall(200.0, (D - 1) as f32, 46.0)
+    }
+
+    fn earth_dam_height(x: usize, z: usize) -> f32 {
+        let (xf, zf) = (x as f32, z as f32);
+        let across = (xf - MID).abs();
+        // The valley: narrow behind the dam, so the lake fills quickly, and just
+        // wide enough below it for the town — right where the flood comes through.
+        let half_width = 14.0 + 10.0 * smoothstep(110.0, 160.0, zf);
+        let hills = 65.0 * smoothstep(half_width, half_width + 45.0, across);
+        let bed = -3.0 * (-(across / 6.0).powi(2)).exp(); // shallow stream bed
+        let land = valley_floor(zf) + bed + hills;
+        // The dam: a ridge of soil, flat on top, a touch lower in the middle so
+        // the lake spills there first.
+        let dip = 2.0 * (-(across / 8.0).powi(2)).exp();
+        let crest = valley_floor(DAM_Z) + DAM_HEIGHT - dip;
+        let dam = crest - 1.8 * ((zf - DAM_Z).abs() - 3.0).max(0.0);
+        land.max(dam) + edge_rim(x, z)
+    }
+
+    /// Regenerate the Earth Dam level:
+    ///   cargo test generate_earth_dam -- --ignored
+    #[test]
+    #[ignore]
+    fn generate_earth_dam_level() {
+        let level = LoadedLevel {
+            name: "Earth Dam".into(),
+            heights: (0..W * D).map(|i| earth_dam_height(i % W, i / W)).collect(),
+            source: SourceConfig { x: 0.5, z: 0.18, radius: 2, rate: 8.0, map_rain: 0.0 },
+            objects: vec![ObjectConfig { x: 0.5, z: 0.42, weight: 500.0 }],
+            scenery: vec![SceneryKind::Trees, SceneryKind::City],
+            erosion: 1.0,
+        };
+        level::write_template("levels/earth-dam.yaml", &level, W, D).unwrap();
+    }
+
+    // --- Running a level without the game -----------------------------------
+
+    struct Sim {
+        land: Terrain,
+        soil: Soil,
+        depth: Vec<f32>,
+        flow: Vec<Vec2>,
+        source: Source,
+        frame: usize,
+    }
+
+    impl Sim {
+        /// A shipped level, with its own soil or — `Some` — another one.
+        fn load(name: &str, erosion: Option<f32>) -> Self {
+            let l = level::load(&format!("levels/{name}.yaml"), W, D).unwrap();
+            Sim {
+                land: Terrain::new(l.heights),
+                soil: Soil::new(erosion.unwrap_or(l.erosion)),
+                depth: vec![0.0; W * D],
+                flow: vec![Vec2::ZERO; W * D],
+                source: Source::from_config(&l.source),
+                frame: 0,
+            }
+        }
+
+        fn secs(&self) -> f32 {
+            self.frame as f32 * DT
+        }
+
+        fn step(&mut self) {
+            let secs = self.secs();
+            storm_frame(&mut self.depth, &self.land.height, &self.source, secs, &mut self.flow);
+            erode(&mut self.land, &mut self.soil, &self.depth, &self.flow, &vec![0.0; W * D]);
+            self.frame += 1;
+        }
+
+        /// Ground now + soil in the water + soil gone down the drain, minus the
+        /// ground there was: 0 if none was made or lost. (f64: 90,000 heights.)
+        fn soil_error(&self) -> f64 {
+            let sum = |v: &[f32]| v.iter().map(|&x| x as f64).sum::<f64>();
+            sum(&self.land.height) + sum(&self.soil.carried) + self.soil.washed_away as f64 - sum(&self.land.original)
+        }
+
+        /// How far each cell's ground has moved, up or down, smallest first.
+        fn changes(&self) -> Vec<f32> {
+            let mut c: Vec<f32> =
+                self.land.height.iter().zip(&self.land.original).map(|(a, b)| (a - b).abs()).collect();
+            c.sort_by(f32::total_cmp);
+            c
+        }
+
+        fn assert_sane(&self) {
+            assert!(self.land.height.iter().all(|h| h.is_finite() && (-1.0..400.0).contains(h)), "ground blew up");
+            assert!(self.depth.iter().all(|d| d.is_finite() && *d >= 0.0), "water blew up");
+            assert!(self.soil.carried.iter().all(|c| c.is_finite() && *c >= 0.0), "carried soil blew up");
+        }
+    }
+
+    // --- The Earth Dam does what it's for -----------------------------------
+
+    const DAM_ROWS: std::ops::Range<usize> = 80..112; // rows the dam covers
+
+    /// Top of the dam in column `x`: what water there has to get over.
+    fn dam_top(h: &[f32], x: usize) -> f32 {
+        DAM_ROWS.map(|z| h[idx(x, z)]).fold(f32::MIN, f32::max)
+    }
+
+    /// The lowest way over the dam.
+    fn notch(h: &[f32]) -> f32 {
+        (110..190).map(|x| dam_top(h, x)).fold(f32::MAX, f32::min)
+    }
+
+    /// Water level in the lake just behind the dam.
+    fn lake(s: &Sim) -> f32 {
+        let i = idx(MID as usize, 82);
+        s.land.height[i] + s.depth[i]
+    }
+
+    /// Water is over the crest (well over a splash).
+    fn spilling(s: &Sim) -> bool {
+        s.depth[idx(MID as usize, DAM_Z as usize)] > 0.15
+    }
+
+    #[test]
+    fn earth_dam_holds_then_breaches_and_drains_the_lake() {
+        let mut s = Sim::load("earth-dam", None);
+        let full = notch(&s.land.height) - valley_floor(DAM_Z); // how much dam there is to cut through
+        let start = notch(&s.land.height);
+
+        // Holds: the lake takes a while to fill, and the dam stands till it spills.
+        while !spilling(&s) {
+            assert!(s.secs() < 90.0, "the lake never reached the crest");
+            s.step();
+        }
+        let spill = s.secs();
+        assert!(spill > 30.0, "no time to look around: spilled after {spill}s");
+        assert!(start - notch(&s.land.height) < 0.5, "the dam wore down before the water got over it");
+
+        // Breaches: a minute later most of its height is cut through.
+        let mut peak = 0.0f32;
+        while s.secs() < spill + 60.0 {
+            s.step();
+            peak = peak.max(lake(&s));
+        }
+        s.assert_sane();
+        let cut = (start - notch(&s.land.height)) / full;
+        assert!(cut > 0.6, "after a minute only {cut:.2} of the dam is cut through");
+        // …by a channel, not a slot, and not by melting the whole dam.
+        let gone = (110..190).filter(|&x| dam_top(&s.land.height, x) < start - full * 0.5).count();
+        assert!((5..=50).contains(&gone), "the breach is {gone} cells wide");
+
+        // Drains: another half minute and the lake has lost much of its depth.
+        while s.secs() < spill + 90.0 {
+            s.step();
+        }
+        let fell = (peak - lake(&s)) / (peak - valley_floor(DAM_Z));
+        assert!(fell > 0.4, "the lake only fell by {fell:.2} of its depth");
+        s.assert_sane();
+        assert!(s.soil_error().abs() < 20.0, "soil made or lost: {}", s.soil_error());
+        println!("spill {spill:.0}s cut {cut:.2} gone {gone} fell {fell:.2} soil error {:.2}", s.soil_error());
+    }
+
+    /// The breach is erosion's doing: on ground that can't wear, the same dam
+    /// still stands and the lake stays full.
+    #[test]
+    fn earth_dam_stands_without_erosion() {
+        let mut s = Sim::load("earth-dam", Some(0.0));
+        while s.secs() < 120.0 {
+            s.step();
+        }
+        assert!(spilling(&s));
+        assert_eq!(s.land.height, s.land.original);
+        assert!(lake(&s) > notch(&s.land.height));
+    }
+
+    // --- Other levels keep their shape --------------------------------------
+
+    /// After a minute of storm almost all of the level is as it was: 95% of the
+    /// ground has moved less than `most`, and under 5% has changed a lot.
+    fn keeps_its_shape(name: &str, most: f32) {
+        let mut s = Sim::load(name, None);
+        while s.secs() < 60.0 {
+            s.step();
+        }
+        s.assert_sane();
+        let c = s.changes();
+        let p95 = c[c.len() * 95 / 100];
+        let big = c.iter().filter(|&&v| v > 5.0).count() as f32 / c.len() as f32;
+        println!("{name}: p95 {p95:.2}, over 5: {big:.3}, most {:.1}, soil error {:.2}", c[c.len() - 1], s.soil_error());
+        assert!(p95 < most, "{name}: 5% of the ground moved more than {p95:.2}");
+        assert!(big < 0.05, "{name}: {big:.3} of the ground moved more than 5");
+    }
+
+    #[test]
+    fn valley_keeps_its_shape() {
+        keeps_its_shape("valley", 1.0);
+    }
+
+    #[test]
+    fn waterfall_keeps_its_cliff() {
+        keeps_its_shape("waterfall", 2.0);
+    }
+
+    /// The rest of the shipped levels (slower, so on request):
+    ///   cargo test all_levels_keep -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn all_levels_keep_their_shape() {
+        std::thread::scope(|scope| {
+            for name in ["badlands", "cascades", "highland-lake", "monsoon", "river-delta", "town-in-peril", "winding-river"] {
+                scope.spawn(move || keeps_its_shape(name, 5.0));
+            }
+        });
+    }
+
+    // --- The rules, one at a time -------------------------------------------
+
+    /// Slope down +z by `drop` per cell, high enough to dig into.
+    fn slope(drop: f32) -> Terrain {
+        Terrain::new((0..W * D).map(|i| 50.0 + (D - 1 - i / W) as f32 * drop).collect())
+    }
+
+    #[test]
+    fn still_water_moves_nothing() {
+        let mut land = slope(0.0);
+        let mut soil = Soil::new(1.0);
+        let moved = erode(&mut land, &mut soil, &vec![30.0; W * D], &vec![Vec2::ZERO; W * D], &vec![0.0; W * D]);
+        assert!(!moved);
+        assert_eq!(land.height, land.original);
+    }
+
+    #[test]
+    fn fast_water_digs_but_not_under_a_wall_or_into_rock() {
+        let i = idx(W / 2, D / 2);
+        let flow = vec![Vec2::new(0.0, 2.0); W * D];
+        let dig = |drop: f32, wall: f32| {
+            let mut land = slope(drop);
+            let mut soil = Soil::new(1.0);
+            let mut obstacle = vec![0.0; W * D];
+            obstacle[i] = wall;
+            dig_and_settle(&mut land, &mut soil, &vec![1.0; W * D], &flow, &obstacle);
+            land.original[i] - land.height[i]
+        };
+        assert!(dig(2.0, 0.0) > 0.0);
+        assert_eq!(dig(2.0, 5.0), 0.0, "a wall shields the ground under it");
+        assert_eq!(dig(ROCK + 1.0, 0.0), 0.0, "a cliff the level made is rock");
+    }
+
+    #[test]
+    fn soil_settles_where_the_water_dries_up() {
+        let i = idx(W / 2, D / 2);
+        let mut land = slope(0.0);
+        let mut soil = Soil::new(1.0);
+        soil.carried[i] = 0.5;
+        erode(&mut land, &mut soil, &vec![0.0; W * D], &vec![Vec2::ZERO; W * D], &vec![0.0; W * D]);
+        assert_eq!(land.height[i], 50.5);
+        assert_eq!(soil.carried[i], 0.0);
+    }
+
+    #[test]
+    fn dug_banks_slump_but_the_levels_own_cliffs_stand() {
+        let mut land = slope(0.0);
+        let cliff = |x: usize| if x < 100 { 80.0 } else { 50.0 };
+        for i in 0..W * D {
+            land.height[i] = cliff(i % W);
+        }
+        land = Terrain::new(land.height);
+        assert!(!slump(&mut land), "the cliff came with the level");
+        // Dig a deep hole well away from it: its sides fall in until they can hold.
+        let i = idx(200, 150);
+        land.height[i] -= 30.0;
+        let before: f64 = land.height.iter().map(|&h| h as f64).sum();
+        for _ in 0..2000 {
+            slump(&mut land);
+        }
+        for j in [i - 1, i + 1, i - W, i + W] {
+            assert!(land.height[j] - land.height[i] <= TALUS + 0.01);
+        }
+        let after: f64 = land.height.iter().map(|&h| h as f64).sum();
+        assert!((before - after).abs() < 0.1, "slumping only moves soil");
+    }
+}

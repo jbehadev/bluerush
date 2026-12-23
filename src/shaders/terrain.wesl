@@ -6,7 +6,8 @@
 //   1. Height — low ground near the stream bed is sand (darker where it's
 //               usually wet), higher ground is grass.
 //   2. Slope  — steep faces can't hold soil, so they show bare rock.
-//   3. Noise  — large blotches of dry grass / dirt break up the bands so the
+//   3. Erosion — ground the water has dug up or dumped is bare brown soil.
+//   4. Noise  — large blotches of dry grass / dirt break up the bands so the
 //               boundaries wander naturally, and fine grain gives texture up close.
 //
 // Blending per pixel (instead of per vertex on the CPU) is what makes this work:
@@ -26,6 +27,7 @@ struct TerrainSettings {
     grass: vec4<f32>,
     dry_grass: vec4<f32>,
     rock: vec4<f32>,
+    soil: vec4<f32>,
     // x = sand line (0..1 of the level's height range): grass starts above it.
     // y = rock slope: surfaces with normal.y below this are bare rock.
     // z = grain strength (light/dark variation), w = unused.
@@ -78,7 +80,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // bigger and fainter, or the same 60-unit pattern repeated for kilometres
     // reads as camouflage. (Cross-fade to a second, bigger noise rather than
     // scaling one by distance — that warps the patches into radial streaks.)
-    let far = in.uv.y;
+    // (Below 0, UV.y means something else: see `bare`.)
+    let far = max(in.uv.y, 0.0);
     let near_blotch = gnoise(p.xz / 60.0) + 0.5 * gnoise(p.xz / 23.0 + vec2(7.3, 2.9));
     let far_blotch = gnoise(p.xz / 380.0 + vec2(3.1, 8.7)) + 0.5 * gnoise(p.xz / 140.0 + vec2(5.5, 1.2));
     let blotch = mix(near_blotch, 0.7 * far_blotch, smoothstep(0.0, 0.5, far));
@@ -94,6 +97,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let grass = mix(ground.grass.rgb, ground.dry_grass.rgb, smoothstep(-0.2, 0.6, blotch));
     color = mix(color, grass, smoothstep(sand_line - 0.03, sand_line + 0.05, hw));
 
+    // Eroded ground: UV.y runs 0 .. -1 as the water strips the grass off. The
+    // blotches make the edge ragged.
+    let bare = smoothstep(0.2, 0.8, -in.uv.y + 0.15 * blotch * step(in.uv.y, -0.01));
+    color = mix(color, ground.soil.rgb * (1.0 + 0.12 * blotch), bare);
+
     // 2. Slope → rock. normal.y is 1 on flat ground and falls toward 0 on a cliff.
     let rock_line = ground.params.y + 0.05 * blotch;
     let rockiness = 1.0 - smoothstep(rock_line - 0.06, rock_line + 0.06, n.y);
@@ -103,7 +111,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let rock = ground.rock.rgb * (1.0 + 0.18 * strata);
     color = mix(color, rock, rockiness);
 
-    // 3. Grain: a little light/dark variation everywhere so it reads as a
+    // 4. Grain: a little light/dark variation everywhere so it reads as a
     //    surface rather than flat paint.
     color *= 1.0 + ground.params.z * fine;
 

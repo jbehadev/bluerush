@@ -1,0 +1,16 @@
+name: Earth Dam
+heightmap: earth-dam.png
+height_scale: 243.25
+source:
+  x: 0.5
+  z: 0.18
+  radius: 2
+  rate: 8.0
+objects:
+- x: 0.5
+  z: 0.42
+  weight: 500.0
+scenery:
+- trees
+- city
+erosion: 1.0

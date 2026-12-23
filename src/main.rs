@@ -6,6 +6,7 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use crate::config::AppConfig;
 
 mod config;
+mod erosion;
 mod flood;
 mod fps;
 mod level;
