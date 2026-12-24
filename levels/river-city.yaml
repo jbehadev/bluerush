@@ -10,6 +10,7 @@ source:
   rate: 80.0
   start: 0.06
   ramp: 130.0
+  lasts: 115.0
 objects:
 - x: 0.52370954
   z: 0.4347826
@@ -32,3 +33,6 @@ city:
   - 0.62876254
   - 0.78929764
   cars: 36
+goal:
+  save: 0.85
+  time: 195.0

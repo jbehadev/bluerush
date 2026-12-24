@@ -499,9 +499,10 @@ fn is_flat(ground: &[f32], (x, z): (usize, usize), r: usize, most: f32) -> bool 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::flood::{edge_rim, storm_frame, Source, FLOW_TO_SPEED, DT};
+    use crate::goal::GoalConfig;
     use crate::level::{self, LoadedLevel, ObjectConfig, SourceConfig};
     use crate::scenery::{floor_with_piers, SceneryKind};
 
@@ -520,7 +521,7 @@ mod tests {
 
     /// Centre of the river (cells) at row `z`: winds through the hills, then
     /// takes one lazy S through the city.
-    fn river_x(z: f32) -> f32 {
+    pub(crate) fn river_x(z: f32) -> f32 {
         MID + 34.0 * (z / CITY_Z * std::f32::consts::TAU * 1.25).sin() * (1.0 - smoothstep(105.0, CITY_Z, z))
             + 15.0 * ((z - 140.0) / 150.0 * std::f32::consts::TAU).sin() * smoothstep(140.0, 165.0, z)
     }
@@ -556,7 +557,7 @@ mod tests {
         let (wm, dm) = ((W - 1) as f32, (D - 1) as f32);
         // A steady river to begin with; the storm then builds to many times that.
         let source = SourceConfig {
-                x: river_x(12.0) / wm, z: 12.0 / dm, radius: 2, rate: 80.0, map_rain: 0.0, start: 0.06, ramp: 130.0,
+                x: river_x(12.0) / wm, z: 12.0 / dm, radius: 2, rate: 80.0, map_rain: 0.0, start: 0.06, ramp: 130.0, lasts: 115.0,
         };
         let heights: Vec<f32> = (0..W * D).map(|i| river_city_height(i % W, i / W)).collect();
         let city = CityConfig {
@@ -576,6 +577,7 @@ mod tests {
             scenery: vec![SceneryKind::Trees, SceneryKind::City],
             erosion: level::DEFAULT_EROSION,
             city: Some(city),
+            goal: Some(GoalConfig { save: 0.85, time: 195.0 }),
         };
         level::write_template("levels/river-city.yaml", &level, W, D).unwrap();
     }

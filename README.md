@@ -49,6 +49,7 @@ src/
   cars.rs   — Cars that drive the city until the flood takes them
   city.rs   — Plans a city: curving streets, bridge sites, building lots
   scenery.rs, scenery/bridge.rs — Trees, buildings and ruins; bridges
+  goal.rs   — Winning and losing: the goal, the count and the verdict
   level.rs  — Level yaml + PNG heightmap loading
   shaders/  — water.wesl, terrain.wesl (embedded into the binary)
 levels/     — Shipped levels (*.yaml + *.png heightmaps)

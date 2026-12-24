@@ -59,6 +59,7 @@ source:                 # where water enters the map
   rate: 110.0           # water depth added per second (0 = no stream from the cloud)
   start: 0.25           # optional: the storm's strength when the level loads, 0..1 (default 0.25)
   ramp: 45.0            # optional: seconds until it reaches full strength (default 45)
+  lasts: 115.0          # optional: seconds until the storm passes and eases back to `start` (default: never)
   map_rain: 0.6         # optional: depth/sec rained on EVERY cell of the map (default 0 = off)
 objects:                # starting blocks (optional)
   - { x: 0.71, z: 0.50, weight: 4000.0 }   # heavy — dams the stream
@@ -106,6 +107,18 @@ Cars drive the streets and bridges, and turn round at deep water, a fallen bridg
 or a block or wall in the road. Water about 1.3 deep lifts them, and from then on
 they go where it takes them.
 Streets are painted on the land, so they wash away with it.
+
+**A goal.** Add this and the level can be won or lost:
+
+```yaml
+goal:
+  save: 0.85   # share of the buildings that must still stand...
+  time: 195.0  # ...this many seconds in
+```
+
+A panel shows the time left and what has survived. Falling below the share loses
+at once. Turning the storm off (WAVE) or toggling scenery makes it practice until
+you press R. It counts buildings, so the level needs the `city` set.
 
 **Erosion.** Fast, shallow water digs up the ground, carries the soil along and
 drops it where it slows down; banks cut too steep slump. `erosion` sets how soft
@@ -156,7 +169,7 @@ level's starting objects:
 | Badlands | `levels/badlands.yaml` | No channel at all — lumpy, domain-warped noise terrain full of hollows and saddles. The spring sits on the highest hill at the back; the water fills each hollow until it finds the lowest lip, then spills on. You can't tell where it'll go until it gets there. |
 | Monsoon | `levels/monsoon.yaml` | No spring — rain falls on the whole map (`map_rain`). Hillsides shed into two side valleys that join a winding main valley; three ponds down it fill, spill over their lips and feed the next, on to the drain. Three blocks sit in the main valley for the runoff to carry. |
 | Town in Peril | `levels/town-in-peril.yaml` | A puzzle. A town sits in a low pocket on a shelf, and the gully from the spring runs straight into it — left alone, the town floods in about a minute and a half. Partway down, a side gully splits off to the drain behind a low saddle: dam the main gully just below the fork (a heavy block or two) and the water turns aside. |
-| River City | `levels/river-city.yaml` | A city on both banks of a river. The river is already running when you start. A storm breaks far upstream, and after about a minute the river begins to climb its banks; at around a minute and a half it spills into the streets. Left alone, about half the city is deep under water after three minutes. |
+| River City | `levels/river-city.yaml` | A city on both banks of a river. The river is already running when you start. A storm breaks far upstream, and after about a minute the river begins to climb its banks; at around a minute and a half it spills into the streets. Save 85% of the buildings until the storm has passed, 3:15 in. Left alone, the city is lost at about 2:20. |
 
 ## Making a new level
 
